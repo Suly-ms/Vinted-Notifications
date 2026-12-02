@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Configuration - Vinted Notifications{% endblock %}
+{% block title %}Configuration - Deal Watcher{% endblock %}
 
 {% block content %}
 <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
@@ -133,6 +133,55 @@
                         <div class="col-md-12">
                             <div class="card h-100">
                                 <div class="card-header d-flex align-items-center">
+                                    <i class="bi bi-bag me-2 text-info"></i>
+                                    <h5 class="card-title mb-0">eBay</h5>
+                                </div>
+                                <div class="card-body">
+                                    <p class="small text-muted">Searches ticked "eBay" use the official eBay Browse
+                                        API. Create a free account on developer.ebay.com, create an application and copy
+                                        its <strong>Production</strong> keyset here.</p>
+                                    <div class="row">
+                                        <div class="col-md-6 mb-3">
+                                            <label for="ebay_client_id" class="form-label">Client ID (App ID)</label>
+                                            <input type="text" class="form-control" id="ebay_client_id"
+                                                   name="ebay_client_id" maxlength="200" autocomplete="off"
+                                                   value="{{ params.ebay_client_id }}">
+                                        </div>
+                                        <div class="col-md-6 mb-3">
+                                            <label for="ebay_client_secret" class="form-label">Client Secret (Cert ID)</label>
+                                            <input type="password" class="form-control" id="ebay_client_secret"
+                                                   name="ebay_client_secret" maxlength="200" autocomplete="new-password"
+                                                   placeholder="{{ secret_placeholder ~ ' (unchanged)' if has_ebay_secret else 'PRD-...' }}">
+                                            {% if has_ebay_secret %}
+                                            <div class="form-check mt-1">
+                                                <input class="form-check-input" type="checkbox"
+                                                       id="ebay_client_secret_clear" name="ebay_client_secret_clear">
+                                                <label class="form-check-label" for="ebay_client_secret_clear">Remove the
+                                                    saved secret</label>
+                                            </div>
+                                            {% endif %}
+                                        </div>
+                                        <div class="col-md-6 mb-3">
+                                            <label for="ebay_min_interval" class="form-label">Search interval per query
+                                                (seconds)</label>
+                                            <input type="number" class="form-control" id="ebay_min_interval"
+                                                   name="ebay_min_interval" min="60" max="86400"
+                                                   value="{{ params.ebay_min_interval or 300 }}">
+                                            <small class="form-text text-muted">eBay allows 5,000 calls a day by default:
+                                                300 s covers about 17 eBay searches.</small>
+                                        </div>
+                                    </div>
+                                    <button type="button" class="btn btn-outline-secondary btn-sm" id="ebay-test-btn">
+                                        <i class="bi bi-plug me-1"></i> Test eBay connection (saved settings)
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="row mb-4">
+                        <div class="col-md-12">
+                            <div class="card h-100">
+                                <div class="card-header d-flex align-items-center">
                                     <i class="bi bi-shield-lock me-2 text-info"></i>
                                     <h5 class="card-title mb-0">Proxy Settings</h5>
                                 </div>
@@ -194,8 +243,10 @@
                                                           name="message_template"
                                                           rows="6">{{ params.message_template }}</textarea>
                                                 <small class="form-text text-muted">Body of each notification (the item title is the notification title).
-                                                    Available variables: {title}, {price}, {fee} (buyer protection), {total} (price + fee, shipping
-                                                    excluded), {brand}, {size}, {url}, {image}</small>
+                                                    Available variables: {title}, {price}, {total} (what the max price applies to),
+                                                    {costs} (e.g. "+ 0.95 EUR protection, shipping extra" or "+ 4.99 EUR
+                                                    shipping"), {fee} (Vinted buyer protection), {shipping} (eBay), {source}
+                                                    (Vinted, eBay), {brand}, {size}, {url}, {image}</small>
                                             </div>
                                         </div>
                                         <div class="col-md-12">
@@ -349,6 +400,16 @@
         document.getElementById('ntfy-test-btn').addEventListener('click', function () {
             this.disabled = true;
             fetch('/ntfy/test', {method: 'POST'})
+                .then(response => response.json())
+                .then(data => showAlert(data.message, data.status))
+                .catch(() => showAlert('Could not reach the server.', 'error'))
+                .finally(() => { this.disabled = false; });
+        });
+
+        // eBay connection test
+        document.getElementById('ebay-test-btn').addEventListener('click', function () {
+            this.disabled = true;
+            fetch('/ebay/test', {method: 'POST'})
                 .then(response => response.json())
                 .then(data => showAlert(data.message, data.status))
                 .catch(() => showAlert('Could not reach the server.', 'error'))

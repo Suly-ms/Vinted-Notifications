@@ -59,7 +59,7 @@ def build_payload(notification, topic, priority=3):
     """Translate a core notification dict into an ntfy JSON publish body."""
     payload = {
         "topic": topic,
-        "title": (notification.get("title") or "New Vinted item")[:250],
+        "title": (notification.get("title") or "New listing")[:250],
         "message": notification.get("message") or "",
         "priority": int(priority),
         "tags": ["shopping_bags"],
@@ -68,7 +68,12 @@ def build_payload(notification, topic, priority=3):
     if url:
         payload["click"] = url
         payload["actions"] = [
-            {"action": "view", "label": "Open Vinted", "url": url, "clear": True}
+            {
+                "action": "view",
+                "label": f"Open {notification.get('source_label') or 'listing'}",
+                "url": url,
+                "clear": True,
+            }
         ]
     photo_url = notification.get("photo_url")
     if photo_url:

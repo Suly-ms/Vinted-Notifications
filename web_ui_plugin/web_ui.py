@@ -30,9 +30,11 @@ from flask import (
 import core
 import db
 import search_builder
+import sources
 from logger import get_logger
 from ntfy_plugin import ntfy
 from pyVintedVN import requester
+from sources.ebay import MARKETPLACES
 from wsgi_server import serve_until
 
 logger = get_logger(__name__)
@@ -85,7 +87,7 @@ def _credentials():
 def _is_authorized():
     username, password = _credentials()
     if not password:
-        # Never serve the UI without a password (vinted_notifications.py always sets one).
+        # Never serve the UI without a password (deal_watcher.py always sets one).
         return False
     auth = request.authorization
     if auth is None or auth.type != "basic":
@@ -112,7 +114,7 @@ def enforce_security():
         return Response(
             "Authentication required.",
             401,
-            {"WWW-Authenticate": 'Basic realm="Vinted Notifications", charset="UTF-8"'},
+            {"WWW-Authenticate": 'Basic realm="Deal Watcher", charset="UTF-8"'},
         )
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         sent = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
@@ -163,21 +165,47 @@ def _item_url(query_url, item_id):
     return f"{parsed.scheme}://{parsed.netloc}/items/{item_id}"
 
 
+def _format_item(row):
+    source = row[10] if len(row) > 10 else "vinted"
+    stored_url = row[11] if len(row) > 11 else None
+    if stored_url and not stored_url.startswith("https://"):
+        stored_url = None
+    if not stored_url and source == "vinted":
+        stored_url = _item_url(row[5], row[0])
+    return {
+        "title": row[1],
+        "price": row[2],
+        "currency": row[3],
+        "timestamp": _fmt_ts(row[4]),
+        "query": core.query_display_name(row[5], row[7]),
+        "url": stored_url,
+        "photo_url": row[6],
+        "total": row[8] if len(row) > 8 else None,
+        "notified": row[9] if len(row) > 9 else True,
+        "source": source,
+        "source_label": sources.label(source),
+        "costs": (
+            core.extra_costs(
+                _StoredItem(source, row[3], row[12], row[13] if len(row) > 13 else None)
+            )
+            if len(row) > 12
+            else None
+        ),
+    }
+
+
+class _StoredItem:
+    """The fields of a stored item that core.extra_costs reads."""
+
+    def __init__(self, source, currency, shipping, service_fee):
+        self.source = source
+        self.currency = currency
+        self.shipping = shipping
+        self.service_fee = service_fee
+
+
 def _format_items(rows):
-    return [
-        {
-            "title": row[1],
-            "price": row[2],
-            "currency": row[3],
-            "timestamp": _fmt_ts(row[4]),
-            "query": core.query_display_name(row[5], row[7]),
-            "url": _item_url(row[5], row[0]),
-            "photo_url": row[6],
-            "total": row[8] if len(row) > 8 else None,
-            "notified": row[9] if len(row) > 9 else True,
-        }
-        for row in rows
-    ]
+    return [_format_item(row) for row in rows]
 
 
 def _format_queries(rows, with_builder=False):
@@ -185,6 +213,7 @@ def _format_queries(rows, with_builder=False):
     countries = db.get_seller_countries() if with_builder else {}
     words = db.get_required_words() if with_builder else {}
     excluded = db.get_excluded_words() if with_builder else {}
+    query_sources = db.get_query_sources() if with_builder else {}
     formatted = []
     for i, (query_id, query_url, last_item, query_name) in enumerate(rows):
         entry = {
@@ -200,18 +229,26 @@ def _format_queries(rows, with_builder=False):
             query_countries = countries.get(query_id, [])
             query_words = words.get(query_id, [])
             query_excluded = excluded.get(query_id, [])
+            names, options = query_sources.get(query_id, (None, None))
+            fields = search_builder.parse_url(
+                query_url,
+                query_labels,
+                query_countries,
+                query_words,
+                query_excluded,
+                names,
+                options,
+            )
             entry["summary"] = search_builder.describe(
-                query_url, query_labels, query_countries, query_words, query_excluded
+                query_url,
+                query_labels,
+                query_countries,
+                query_words,
+                query_excluded,
+                names,
+                options,
             )
-            entry["form"] = search_builder.form_values(
-                search_builder.parse_url(
-                    query_url,
-                    query_labels,
-                    query_countries,
-                    query_words,
-                    query_excluded,
-                )
-            )
+            entry["form"] = search_builder.form_values(fields)
             entry["extra_filters"] = sorted(
                 {k.removesuffix("[]") for k, _ in entry["form"]["extra_params"]}
             )
@@ -260,6 +297,11 @@ def _builder_context():
         "default_domain": search_builder.DEFAULT_DOMAIN,
         "domain_currency": search_builder.DOMAIN_CURRENCY,
         "new_form": search_builder.empty_form_values(),
+        "sources": [
+            {"name": name, "label": source.label, "setup_error": source.setup_error()}
+            for name, source in sources.SOURCES.items()
+        ],
+        "ebay_marketplaces": MARKETPLACES,
     }
 
 
@@ -304,6 +346,8 @@ def add_query():
         fields["seller_countries"],
         fields["required_words"],
         fields["excluded_words"],
+        fields["sources"],
+        fields["source_options"],
     )
     if is_new_query and _request_scrape():
         message += " Searching now: results appear in Items within a few seconds."
@@ -350,6 +394,8 @@ def update_query(query_id):
         fields["seller_countries"],
         fields["required_words"],
         fields["excluded_words"],
+        fields["sources"],
+        fields["source_options"],
     )
     if success and _request_scrape():
         message += " Searching now: results appear in Items within a few seconds."
@@ -454,13 +500,21 @@ def items():
 def config():
     params = db.get_all_parameters()
     has_ntfy_token = bool(params.get("ntfy_token"))
-    params["ntfy_token"] = ""  # never send secrets back to the browser
+    has_ebay_secret = bool(params.get("ebay_client_secret"))
+    # Never send secrets back to the browser.
+    params["ntfy_token"] = ""
+    params["ebay_client_secret"] = ""
     return render_template(
         "config.html",
         params=params,
         has_ntfy_token=has_ntfy_token,
+        has_ebay_secret=has_ebay_secret,
         secret_placeholder=SECRET_PLACEHOLDER,
     )
+
+
+# eBay keys look like "Name-App-PRD-0a1b2c3d4-5e6f7a8b" (Client ID) or "PRD-0a1b2c3d4e5f-..." (Client Secret).
+EBAY_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,200}$")
 
 
 def _validate_int(form, key, minimum, maximum, label, errors):
@@ -485,6 +539,7 @@ def validate_config_form(form):
         ("items_per_query", 1, 96, "Items per query"),
         ("query_refresh_delay", 10, 86400, "Query refresh delay"),
         ("ntfy_priority", 1, 5, "ntfy priority"),
+        ("ebay_min_interval", 60, 86400, "eBay search interval"),
     ):
         values[key] = _validate_int(form, key, minimum, maximum, label, errors)
 
@@ -498,6 +553,18 @@ def validate_config_form(form):
         values["ntfy_token"] = ""
     elif form.get("ntfy_token", "").strip():
         values["ntfy_token"] = form["ntfy_token"].strip()
+
+    ebay_client_id = form.get("ebay_client_id", "").strip()
+    if ebay_client_id and not EBAY_KEY_RE.match(ebay_client_id):
+        errors.append("The eBay Client ID looks invalid.")
+    values["ebay_client_id"] = ebay_client_id
+    if "ebay_client_secret_clear" in form:
+        values["ebay_client_secret"] = ""
+    elif form.get("ebay_client_secret", "").strip():
+        secret = form["ebay_client_secret"].strip()
+        if not EBAY_KEY_RE.match(secret):
+            errors.append("The eBay Client Secret looks invalid.")
+        values["ebay_client_secret"] = secret
 
     proxy_list_link = form.get("proxy_list_link", "").strip()
     if proxy_list_link and urlparse(proxy_list_link).scheme not in ("http", "https"):
@@ -554,7 +621,7 @@ def ntfy_test():
     try:
         ntfy.send_notification(
             {
-                "title": "Vinted Notifications",
+                "title": "Deal Watcher",
                 "message": "Test notification: ntfy is configured correctly.",
                 "url": None,
                 "photo_url": None,
@@ -563,6 +630,23 @@ def ntfy_test():
     except ntfy.NtfyError as e:
         return jsonify({"status": "error", "message": str(e)})
     return jsonify({"status": "success", "message": "Test notification sent."})
+
+
+@app.route("/ebay/test", methods=["POST"])
+def ebay_test():
+    source = sources.get("ebay")
+    error = source.setup_error()
+    if error:
+        return jsonify({"status": "error", "message": error})
+    try:
+        source.access_token(force=True)
+    except Exception as e:
+        logger.warning(f"eBay test failed: {e!r}")
+        message = (
+            str(e) if isinstance(e, sources.SourceError) else "Could not reach eBay."
+        )
+        return jsonify({"status": "error", "message": message})
+    return jsonify({"status": "success", "message": "eBay accepted the credentials."})
 
 
 @app.route("/control/<process_name>/<action>", methods=["POST"])

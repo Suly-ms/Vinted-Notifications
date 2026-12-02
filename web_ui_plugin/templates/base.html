@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% block title %}Vinted Notifications{% endblock %}</title>
+    <title>{% block title %}Deal Watcher{% endblock %}</title>
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/bootstrap-icons/bootstrap-icons.min.css') }}">
@@ -144,7 +144,7 @@
 <header class="navbar navbar-dark sticky-top app-header flex-md-nowrap p-0 shadow">
     <div class="container-fluid">
         <a class="navbar-brand col-md-2 col-lg-2 me-0" href="/">
-            <i class="bi bi-bell-fill me-2"></i>Vinted Notifications
+            <i class="bi bi-bell-fill me-2"></i>Deal Watcher
         </a>
         <button class="navbar-toggler position-absolute d-md-none collapsed" type="button" data-bs-toggle="collapse"
                 data-bs-target="#sidebarMenu" aria-controls="sidebarMenu" aria-expanded="false"
@@ -236,12 +236,12 @@
             <div class="col-md-4">
                 <p class="mb-1 d-flex align-items-center">
                     <i class="bi bi-bell-fill me-2 text-info"></i>
-                    <strong class="text-info">Vinted Notifications</strong>
+                    <strong class="text-info">Deal Watcher</strong>
                     <span class="badge bg-secondary ms-2">v{{ current_version }}</span>
                 </p>
                 <p class="text-muted small mb-0">
                     &copy; {{ current_year }} <a href="{{ github_url }}" target="_blank"
-                                                 class="text-decoration-none text-info">Vinted Notifications</a>
+                                                 class="text-decoration-none text-info">Deal Watcher</a>
                 </p>
             </div>
             <div class="col-md-4 text-center d-flex flex-column justify-content-center h-100">

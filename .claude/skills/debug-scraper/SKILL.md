@@ -1,9 +1,21 @@
 ---
 name: debug-scraper
-description: Diagnose why a search finds nothing, misses listings, or why scraping fails (HTTP 401/403/404/429, empty results, stale results). Use when the user says a query "finds nothing" or "doesn't work", or when logs show Vinted errors.
+description: Diagnose why a search finds nothing, misses listings, or why scraping fails on Vinted or eBay (HTTP 401/403/404/429, empty results, stale results, source skipped). Use when the user says a query "finds nothing" or "doesn't work", or when logs show source errors.
 ---
 
-# Debug the Vinted scraper
+# Debug the scrapers
+
+Logs say which source failed: `Error scraping query N on eBay: ...`, `eBay skipped: ...`.
+
+## eBay
+
+- `eBay skipped: eBay is not configured` → Client ID/Secret missing in Configuration → eBay.
+- `eBay rejected the credentials` → sandbox keys, or wrong keyset. Production keys are required.
+- `HTTP 429` → daily quota (5,000 calls). Raise `ebay_min_interval`.
+- No results: eBay needs keywords; `deliveryCountry` and the price currency follow the eBay site; auctions are excluded.
+- Use the **Test eBay connection** button. Never print the secret.
+
+## Vinted
 
 The Vinted API is private and undocumented. Read `pyVintedVN/requester.py`, `pyVintedVN/items.py` and `core.clear_item_queue` first.
 

@@ -15,13 +15,18 @@ def _photo_url(photo):
 
 
 class Item:
-    """A single Vinted listing parsed from the catalogue search API.
+    """A single Vinted listing parsed from the catalogue search API (a listing as described in sources/base.py).
 
     Raises ``ValueError`` if the payload lacks the fields needed to notify about it (id, title, price).
 
     Since September 2026 the catalogue no longer exposes photo timestamps, so ``raw_timestamp`` is usually
     ``None``; newness is then decided by comparing listing ids, which Vinted allocates in increasing order.
     """
+
+    source = "vinted"
+    # Shipping is chosen at checkout and not counted; the seller's country needs one extra call (core).
+    shipping = None
+    seller_country = None
 
     def __init__(self, data, site_host="www.vinted.fr"):
         try:

@@ -1,12 +1,12 @@
 # Contributing
 
-Thanks for helping improve Vinted-Notifications.
+Thanks for helping improve Deal Watcher.
 
 ## Setup
 
 ```bash
 git clone <your fork>
-cd Vinted-Notifications
+cd deal-watcher
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 
@@ -16,7 +16,7 @@ docker run -d --name vn-dev-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_USER=vinted 
 
 export DATABASE_URL=postgresql://vinted:dev@localhost:5432/vinted
 export WEB_UI_PASSWORD=dev
-python vinted_notifications.py   # UI on http://localhost:8000
+python deal_watcher.py   # UI on http://localhost:8000
 ```
 
 Run the app from the repository root, because it uses relative paths (`logs/`, `migrations/`).

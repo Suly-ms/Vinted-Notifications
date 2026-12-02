@@ -7,7 +7,7 @@ import time
 import pytest
 import supervisor_helpers as helpers
 
-from vinted_notifications import ProcessSpec, Supervisor
+from deal_watcher import ProcessSpec, Supervisor
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -91,7 +91,7 @@ def test_stop_all_is_clean():
 def test_wait_next_cycle_wakes_up_on_scrape_request():
     import threading
 
-    from vinted_notifications import wait_next_cycle
+    from deal_watcher import wait_next_cycle
 
     stop, scrape_now = threading.Event(), threading.Event()
     threading.Timer(0.3, scrape_now.set).start()

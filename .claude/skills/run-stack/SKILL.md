@@ -5,7 +5,7 @@ description: Build, start, restart, inspect or stop the Docker Compose stack (ap
 
 # Run the Docker Compose stack
 
-Services: `db` (PostgreSQL 18, not published on the host) and `vinted-notifications` (web UI on `127.0.0.1:${WEB_UI_HOST_PORT:-8000}`).
+Services: `db` (PostgreSQL 18, not published on the host) and `deal-watcher` (web UI on `127.0.0.1:${WEB_UI_HOST_PORT:-8000}`).
 
 ## Rules
 
@@ -19,17 +19,17 @@ Services: `db` (PostgreSQL 18, not published on the host) and `vinted-notificati
 ```bash
 docker compose up -d --build            # build and (re)start after code changes
 docker compose ps                       # state and published ports
-docker compose logs --tail=200 vinted-notifications
-docker compose logs -f --since=5m vinted-notifications   # follow (use a timeout)
+docker compose logs --tail=200 deal-watcher
+docker compose logs -f --since=5m deal-watcher   # follow (use a timeout)
 curl -fsS http://127.0.0.1:${WEB_UI_HOST_PORT:-8000}/healthz   # public, no auth
-docker compose restart vinted-notifications
+docker compose restart deal-watcher
 docker compose down                     # stop, keep data
 ```
 
 Read-only database checks (no secrets needed inside the container):
 
 ```bash
-docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT id, query_name, seeded_at FROM queries"'
+docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT id, query_name, sources, seeded_sources FROM queries"'
 docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT key, value FROM parameters WHERE key LIKE '\''ntfy%'\'' AND key <> '\''ntfy_token'\''"'
 ```
 

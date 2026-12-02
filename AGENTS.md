@@ -5,14 +5,15 @@ Humans should read [README.md](README.md), [DESIGN.md](DESIGN.md) and [CONTRIBUT
 
 ## Project in one paragraph
 
-Vinted-Notifications polls Vinted's unofficial catalog API for user-defined search URLs and pushes new listings to ntfy. It is a Python 3.12+ app made of several `multiprocessing` processes (start method `spawn`) that share a PostgreSQL database. A Flask web UI, served by waitress on port 8000 behind HTTP Basic auth, is the control panel. See [DESIGN.md](DESIGN.md) for the architecture.
+Deal Watcher (formerly Vinted-Notifications) polls second-hand marketplaces (sources: Vinted's unofficial catalog API and eBay's official Browse API) for user-defined searches and pushes new listings to ntfy. It is a Python 3.12+ app made of several `multiprocessing` processes (start method `spawn`) that share a PostgreSQL database. A Flask web UI, served by waitress on port 8000 behind HTTP Basic auth, is the control panel. See [DESIGN.md](DESIGN.md) for the architecture.
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
-| `vinted_notifications.py` | Entry point. Runs migrations, starts the processes, and supervises them every 5 s. |
-| `search_builder.py` | Search form ⇄ Vinted catalog URL (country, keywords, brands, price, condition) and query summaries. |
+| `deal_watcher.py` | Entry point. Runs migrations, starts the processes, and supervises them every 5 s. |
+| `search_builder.py` | Search form ⇄ stored search (Vinted-style catalog URL + sources + source options) and query summaries. |
+| `sources/` | Marketplace sources: `base.py` (interface and listing attributes), `vinted.py`, `ebay.py`, registry in `__init__.py`. |
 | `core.py` | Business logic: query normalisation and validation, item filtering, notification payloads, allowlist, banwords, version check. |
 | `db.py` | All PostgreSQL access (psycopg 3, one pool per process) and the migration runner. |
 | `migrations/NNN_*.sql` | Schema migrations, applied in numeric order, recorded in `schema_migrations`. |
@@ -30,7 +31,7 @@ Vinted-Notifications polls Vinted's unofficial catalog API for user-defined sear
 pip install -r requirements-dev.txt
 ruff check . && black --check .
 TEST_DATABASE_URL=postgresql://... pytest      # WIPES that database's public schema
-DATABASE_URL=postgresql://... WEB_UI_PASSWORD=x python vinted_notifications.py
+DATABASE_URL=postgresql://... WEB_UI_PASSWORD=x python deal_watcher.py
 docker compose up -d --build                    # needs .env (see .env.example)
 ```
 
@@ -44,7 +45,8 @@ Project skills live in `.claude/skills/` (Claude Code loads them automatically; 
 | `run-stack` | Build, start, inspect and stop the Docker Compose stack; read logs. |
 | `new-migration` | Add a numbered SQL migration safely. |
 | `add-search-filter` | Add a per-search filter end to end (DB, builder, filtering, UI, tests). |
-| `debug-scraper` | Diagnose empty searches and Vinted API errors. |
+| `debug-scraper` | Diagnose empty searches and Vinted/eBay API errors. |
+| `add-source` | Add a new marketplace source next to Vinted and eBay. |
 
 Recommended VS Code extensions are listed in `.vscode/extensions.json`.
 
@@ -67,10 +69,19 @@ Recommended VS Code extensions are listed in `.vscode/extensions.json`.
    - Insert dynamic data with `textContent`, never `innerHTML`.
    - Do not add external scripts or styles: the CSP forbids them. Vendor them under `static/vendor/`.
    - Never render secrets (the ntfy token) back into pages.
-9. **Notifications** are dicts built by `core.build_notification`: `title`, `message`, `url`, `photo_url`, `price`, `brand`. Plugins consume this shape. Do not parse the formatted message.
-10. **Users never paste Vinted URLs.** Searches are built with `search_builder`; new filters belong there. **Query URLs must still pass `core.normalize_query`** (Vinted hosts only). The scraper sends cookies to the query host.
-11. **Formatting:** `black` and `ruff` (config in `pyproject.toml`). CI runs pytest on 3.12–3.14.
-12. **Do not touch `LICENSE`** (AGPL-3.0).
+9. **Notifications** are dicts built by `core.build_notification`: `title`, `message`, `url`, `photo_url`, `price`, `total`, `brand`, `source`, `source_label`. Plugins consume this shape. Do not parse the formatted message.
+10. **Users never paste marketplace URLs.** Searches are built with `search_builder`; new filters belong there. **Query URLs must still pass `core.normalize_query`** (Vinted hosts only). The Vinted source sends cookies to the query host.
+11. **Listing ids are unique per source only.** Always pass `source` to the `db` item and `seen_items` helpers. Links coming from a source must be validated (https, the source's own domains) before storing them.
+12. **Formatting:** `black` and `ruff` (config in `pyproject.toml`). CI runs pytest on 3.12–3.14.
+13. **Do not touch `LICENSE`** (AGPL-3.0).
+
+## Adding a source
+
+1. Create `sources/<name>.py` with a `Source` subclass: set `name` (stored in the database, never rename it) and `label`, implement `search(query_url, fields, options, limit)`. Return listings with the attributes listed in `sources/base.py`, with ids as strings or ints and https links checked against the source's domains.
+2. Override what applies: `setup_error()` (missing credentials), `begin_cycle()`, `validate()`, `default_options()` / `parse_options()` (source-specific form fields, stored in `queries.source_options[name]`), `describe()`, `min_interval_parameter` (API quota).
+3. Register an instance in `SOURCES` in `sources/__init__.py`. The search form shows a checkbox for it automatically.
+4. Source-specific form fields go in the `query_builder` macro of `queries.html`. Credentials go in `parameters` (migration with `ON CONFLICT DO NOTHING`), are edited on the Configuration page and are never rendered back.
+5. Add tests with mocked HTTP responses (see `tests/test_sources.py`), and document the source in README.md and DESIGN.md (Sources table).
 
 ## Known issues
 

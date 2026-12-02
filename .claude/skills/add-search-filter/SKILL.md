@@ -12,6 +12,11 @@ Users never paste Vinted URLs. Every search is built in the web UI by `search_bu
 
 Prefer a URL filter when Vinted supports the parameter. It reduces results before they reach the app.
 
+Searches run on several sources (`sources/`: Vinted, eBay). A URL filter must also be translated by every other
+source that can express it (eBay: `EbaySource.build_params`), or be documented as source-specific (like brands).
+A local filter applies to every source automatically. A source-only option belongs in that source's
+`parse_options`/`default_options` (stored in `queries.source_options`), not in a new column.
+
 ## Checklist (local filter; follow the same order for a URL filter, skipping 1–2)
 
 1. **Migration**: new `queries` column (use the `new-migration` skill).

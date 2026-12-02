@@ -1,6 +1,5 @@
 """Business logic shared by the scraper, the item extractor and the web UI."""
 
-import math
 import re
 import string
 import threading
@@ -13,8 +12,13 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import requests
 
 import db
+import sources
 from logger import get_logger
-from pyVintedVN import Vinted, requester
+from pyVintedVN import requester
+from sources.vinted import (  # noqa: F401 (re-exported)
+    MIN_NEW_ITEM_WINDOW_MINUTES,
+    new_item_window_minutes,
+)
 from version import __version__
 
 logger = get_logger(__name__)
@@ -23,9 +27,6 @@ logger = get_logger(__name__)
 _VINTED_HOST_RE = re.compile(r"^(www\.)?vinted\.[a-z]{2,3}(\.[a-z]{2})?$")
 _STRIPPED_PARAMS = ("time", "search_id", "disabled_personalization", "page")
 MAX_QUERY_NAME_LENGTH = 100
-
-# Default "is new" window in minutes; widened automatically for long refresh delays.
-MIN_NEW_ITEM_WINDOW_MINUTES = 20
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +89,8 @@ def process_query(
     seller_countries=None,
     required_words=None,
     excluded_words=None,
+    search_sources=None,
+    source_options=None,
 ):
     """Add a query. Returns (message, is_new_query)."""
     try:
@@ -101,6 +104,8 @@ def process_query(
         seller_countries,
         required_words,
         excluded_words,
+        search_sources,
+        source_options,
     ):
         return "Query added.", True
     return "Query already exists.", False
@@ -126,6 +131,8 @@ def process_update_query(
     seller_countries=None,
     required_words=None,
     excluded_words=None,
+    search_sources=None,
+    source_options=None,
 ):
     """Returns (message, success)."""
     try:
@@ -140,6 +147,8 @@ def process_update_query(
         seller_countries,
         required_words,
         excluded_words,
+        search_sources,
+        source_options,
     )
     return message, success
 
@@ -228,24 +237,31 @@ def get_user_country(profile_id):
 # ---------------------------------------------------------------------------
 
 
-def new_item_window_minutes(refresh_delay_seconds):
-    """Items older than this are ignored. Always at least two refresh cycles wide."""
-    return max(
-        MIN_NEW_ITEM_WINDOW_MINUTES, math.ceil(2 * refresh_delay_seconds / 60) + 1
-    )
+# Last search time per (query id, source, search signature), for sources with a minimum interval (API quotas).
+# Lives in the scraper process. An edited search gets a new signature and runs at once.
+_last_search = {}
+
+
+def _due(source, key, now):
+    if not source.min_interval_parameter:
+        return True
+    try:
+        interval = int(db.get_parameter(source.min_interval_parameter) or 0)
+    except ValueError:
+        interval = 0
+    last = _last_search.get(key)
+    return last is None or now - last >= interval
 
 
 def process_items(queue, stop_event=None):
-    """Scrape every query once and put ``(items, query_id)`` batches in ``queue``.
+    """Run every query on each of its sources and put ``(listings, query_id, source_name)`` batches in ``queue``.
 
-    One failing query is logged and does not stop the others. Returns early when ``stop_event`` is set.
+    One failing query or source is logged and does not stop the others. Returns early when ``stop_event`` is set.
     """
+    import search_builder  # imports core: imported here to avoid a cycle
+
     items_per_query = int(db.get_parameter("items_per_query") or 20)
     refresh_delay = int(db.get_parameter("query_refresh_delay") or 60)
-    window = new_item_window_minutes(refresh_delay)
-    vinted = Vinted()
-    # A new anonymous session per cycle: an old one keeps receiving the same frozen search results.
-    requester.reset_sessions()
 
     try:
         pruned = db.prune_seen_items()
@@ -254,17 +270,45 @@ def process_items(queue, stop_event=None):
     except Exception as e:
         logger.error(f"Could not prune seen listings: {e!r}")
 
+    query_sources = db.get_query_sources()
+    started, unavailable = set(), {}
     for query_id, query_url, _, _ in db.get_queries():
-        if stop_event is not None and stop_event.is_set():
-            return
-        try:
-            all_items = vinted.items.search(query_url, nbr_items=items_per_query)
-            # Only filters when the API still provides a timestamp; otherwise the id watermark decides.
-            data = [item for item in all_items if item.is_new_item(minutes=window)]
-            queue.put((data, query_id))
-            logger.info(f"Scraped {len(data)} items for query {query_id}")
-        except Exception as e:
-            logger.error(f"Error scraping query {query_id}: {e!r}")
+        names, options = query_sources.get(query_id, (sources.DEFAULT_SOURCES, {}))
+        fields = search_builder.parse_url(query_url)
+        for name in names:
+            if stop_event is not None and stop_event.is_set():
+                return
+            source = sources.get(name)
+            if source is None:
+                logger.warning(f"Query {query_id}: unknown source {name!r}, skipped")
+                continue
+            if name not in started:
+                started.add(name)
+                error = source.setup_error()
+                if error:
+                    unavailable[name] = error
+                else:
+                    source.begin_cycle(refresh_delay)
+            if name in unavailable:
+                continue
+            source_options = options.get(name) or source.default_options(fields)
+            key = (query_id, name, query_url, repr(sorted(source_options.items())))
+            now = time.monotonic()
+            if not _due(source, key, now):
+                continue
+            _last_search[key] = now
+            try:
+                data = source.search(query_url, fields, source_options, items_per_query)
+                queue.put((data, query_id, name))
+                logger.info(
+                    f"Scraped {len(data)} items for query {query_id} on {source.label}"
+                )
+            except Exception as e:
+                logger.error(
+                    f"Error scraping query {query_id} on {source.label}: {e!r}"
+                )
+    for name, error in unavailable.items():
+        logger.warning(f"{sources.label(name)} skipped: {error}")
 
 
 class _SafeFormatDict(dict):
@@ -274,7 +318,19 @@ class _SafeFormatDict(dict):
         return "{" + key + "}"
 
 
-TEMPLATE_FIELDS = ("title", "price", "fee", "total", "brand", "size", "url", "image")
+TEMPLATE_FIELDS = (
+    "title",
+    "price",
+    "fee",
+    "shipping",
+    "costs",
+    "total",
+    "brand",
+    "size",
+    "url",
+    "image",
+    "source",
+)
 
 
 def _money(amount, currency):
@@ -282,7 +338,10 @@ def _money(amount, currency):
 
 
 def total_price(item):
-    """Price + buyer protection fee (shipping excluded), as a Decimal, or None if unknown."""
+    """What the search's max price applies to, as a Decimal, or None if unknown.
+
+    Vinted: price + buyer protection fee (shipping is chosen at checkout). eBay: price + cheapest shipping.
+    """
     try:
         if getattr(item, "total_price", None) is not None:
             return Decimal(str(item.total_price))
@@ -302,6 +361,21 @@ def query_max_price(query_url):
         return None
 
 
+def extra_costs(item):
+    """Human summary of what is added to the item price, e.g. '+ 0.95 EUR protection, shipping extra'."""
+    fee = getattr(item, "service_fee", None)
+    shipping = getattr(item, "shipping", None)
+    if getattr(item, "source", "vinted") == "vinted":
+        if fee is None:
+            return "shipping extra"
+        return f"+ {_money(fee, item.currency)} protection, shipping extra"
+    if shipping is None:
+        return "shipping not included"
+    if Decimal(str(shipping)) == 0:
+        return "free shipping"
+    return f"+ {_money(shipping, item.currency)} shipping"
+
+
 def format_message(template, item):
     price = _money(item.price, item.currency)
     total = total_price(item)
@@ -309,6 +383,9 @@ def format_message(template, item):
         title=item.title,
         price=price,
         fee=_money(getattr(item, "service_fee", None), item.currency) or "-",
+        shipping=_money(getattr(item, "shipping", None), item.currency) or "-",
+        costs=extra_costs(item),
+        source=sources.label(getattr(item, "source", "vinted")),
         total=_money(total, item.currency) or price,
         brand=item.brand_title or "-",
         size=item.size_title or "-",
@@ -345,6 +422,8 @@ def build_notification(item, template):
         "price": f"{item.price} {item.currency}",
         "total": _money(total_price(item), item.currency),
         "brand": item.brand_title,
+        "source": getattr(item, "source", "vinted"),
+        "source_label": sources.label(getattr(item, "source", "vinted")),
     }
 
 
@@ -375,8 +454,11 @@ class _QueryFilters:
             return False
         if self.allowlist or self.seller_countries:
             # Unknown countries ("XX") are let through rather than silently dropped.
-            seller_id = item.seller_id
-            country = get_user_country(seller_id) if seller_id else "XX"
+            country = getattr(item, "seller_country", None)
+            if not country:
+                seller_id = item.seller_id
+                vinted = getattr(item, "source", "vinted") == "vinted"
+                country = get_user_country(seller_id) if seller_id and vinted else "XX"
             if country != "XX" and (
                 (self.allowlist and country not in self.allowlist)
                 or (self.seller_countries and country not in self.seller_countries)
@@ -388,23 +470,27 @@ class _QueryFilters:
 def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
     """Filter one scraped batch, store the matching listings and notify the new ones.
 
-    A listing is new for a query when its id was never seen in that query's results. On the first batch of a
-    query, the matching listings already online are stored (visible in the web UI) but not notified.
+    Batches are ``(listings, query_id, source_name)`` (``source_name`` defaults to Vinted when omitted).
+    A listing is new for a query when its id was never seen in that query's results on that source. On the first
+    batch of a query on a source, the matching listings already online are stored (visible in the web UI) but not
+    notified.
 
     Checks per candidate (oldest first): already stored by another query, total price over the search's maximum,
     required title words, banwords, seller country. Errors on one item are logged and skipped.
     """
     try:
-        data, query_id = items_queue.get(timeout=timeout)
+        batch = items_queue.get(timeout=timeout)
     except Exception:  # queue.Empty
         return
+    data, query_id = batch[0], batch[1]
+    source = batch[2] if len(batch) > 2 else "vinted"
 
-    ids = [item.id for item in data]
-    seeding = not db.is_query_seeded(query_id)
-    candidates = set(ids) if seeding else db.filter_unseen(query_id, ids)
-    db.mark_seen(query_id, ids)
+    ids = [str(item.id) for item in data]
+    seeding = not db.is_query_seeded(query_id, source)
+    candidates = set(ids) if seeding else db.filter_unseen(query_id, ids, source)
+    db.mark_seen(query_id, ids, source)
     if seeding:
-        db.mark_query_seeded(query_id)
+        db.mark_query_seeded(query_id, source)
     if not candidates:
         return
 
@@ -415,10 +501,10 @@ def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
 
     # The API lists newest first: process oldest first.
     for item in reversed(data):
-        if item.id not in candidates:
+        if str(item.id) not in candidates:
             continue
         try:
-            if db.is_item_in_db_by_id(item.id) or not filters.accepts(item):
+            if db.is_item_in_db_by_id(item.id, source) or not filters.accepts(item):
                 continue
             inserted = db.add_item_to_db(
                 id=item.id,
@@ -431,6 +517,9 @@ def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
                 service_fee=getattr(item, "service_fee", None),
                 total_price=total_price(item),
                 notified=not seeding,
+                source=source,
+                url=item.url,
+                shipping=getattr(item, "shipping", None),
             )
             if inserted:
                 stored += 1
@@ -441,7 +530,8 @@ def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
 
     if seeding:
         logger.info(
-            f"Query {query_id}: first scrape, {stored} of {len(ids)} listings online match the filters "
+            f"Query {query_id}: first scrape on {sources.label(source)}, {stored} of {len(ids)} listings "
+            "online match the filters "
             "(stored without notification)"
         )
 

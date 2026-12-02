@@ -28,7 +28,7 @@ def test_queries_crud(clean_db):
     core.process_query("https://www.vinted.fr/catalog?search_text=adidas")
     other_id = db.get_queries()[1][0]
     message, success = core.process_update_query(other_id, url, None)
-    assert not success and "already uses" in message
+    assert not success and "already has" in message
 
     assert core.process_remove_query(query_id) == ("Query removed.", True)
     assert core.process_remove_query(query_id) == ("Query not found.", False)
@@ -84,15 +84,15 @@ def test_first_scrape_seeds_without_notifying(clean_db, fake_item):
     items = [fake_item(id=9), fake_item(id=7, title="fake"), fake_item(id=5)]
     assert _run(items, query_id) == []  # nothing notified
     assert db.is_query_seeded(query_id)
-    assert db.filter_unseen(query_id, [5, 7, 9, 10]) == {10}
+    assert db.filter_unseen(query_id, [5, 7, 9, 10]) == {"10"}
     # matching listings already online are stored, flagged as not notified
     rows = db.get_items(limit=10)
-    assert sorted(r[0] for r in rows) == [5, 9]
+    assert sorted(r[0] for r in rows) == ["5", "9"]
     assert all(r[9] is False for r in rows)
 
     # a later new listing is stored and notified
     assert len(_run([fake_item(id=10)] + items, query_id)) == 1
-    assert {r[0]: r[9] for r in db.get_items(limit=10)}[10] is True
+    assert {r[0]: r[9] for r in db.get_items(limit=10)}["10"] is True
 
 
 def test_clear_item_queue_pipeline(clean_db, fake_item):
@@ -149,7 +149,7 @@ def test_changing_query_url_resets_seen_items(clean_db):
         query_id, "https://www.vinted.fr/catalog?search_text=new", None
     )
     assert not db.is_query_seeded(query_id)
-    assert db.filter_unseen(query_id, [1, 2]) == {1, 2}
+    assert db.filter_unseen(query_id, [1, 2]) == {"1", "2"}
 
 
 def test_prune_seen_items(clean_db):
@@ -304,7 +304,7 @@ def test_changing_search_filters_clears_its_items(clean_db, fake_item):
     # required words changed (same URL): items cleared, search re-seeded
     core.process_update_query(query_id, url, "renamed", None, [], ["5600"], [])
     assert db.get_total_items_count() == 0 and not db.is_query_seeded(query_id)
-    assert db.filter_unseen(query_id, [1]) == {1}
+    assert db.filter_unseen(query_id, [1]) == {"1"}
 
     # URL changed: same
     _run([fake_item(id=2, title="Ryzen 5 5600")], query_id)
@@ -320,3 +320,49 @@ def test_changing_search_filters_clears_its_items(clean_db, fake_item):
     )
     assert db.get_total_items_count() == 0
     assert core.process_update_query(999, url, None) == ("Query not found.", False)
+
+
+def test_sources_are_seeded_and_deduplicated_separately(clean_db, fake_item):
+    db = clean_db
+    query_id = _seeded_query(db, seen=[1])  # seeded on Vinted only
+    assert db.is_query_seeded(query_id, "vinted")
+    assert not db.is_query_seeded(query_id, "ebay")
+
+    # first eBay batch seeds eBay: stored, nothing notified
+    ebay_listing = fake_item(id=1, title="Same id, other source")
+    ebay_listing.source = "ebay"
+    items_queue, out = queue.Queue(), queue.Queue()
+    items_queue.put(([ebay_listing], query_id, "ebay"))
+    core.clear_item_queue(items_queue, out)
+    assert out.empty() and db.is_query_seeded(query_id, "ebay")
+    rows = db.get_items(limit=10)
+    assert [(r[0], r[10]) for r in rows] == [("1", "ebay")]
+    assert rows[0][11] == "https://www.vinted.fr/items/1"  # url stored
+
+    # the same id on Vinted is a different listing
+    assert db.add_item_to_db(1, "Vinted one", query_id, "5", 1, None, source="vinted")
+    assert db.get_total_items_count() == 2
+
+
+def test_changing_sources_resets_the_search(clean_db):
+    db = clean_db
+    core.process_query(
+        "https://www.vinted.fr/catalog?search_text=x",
+        search_sources=["vinted"],
+        source_options={"ebay": {"marketplace": "EBAY_FR"}},
+    )
+    query_id = db.get_queries()[0][0]
+    db.mark_query_seeded(query_id, "vinted")
+    url = db.get_query(query_id)[1]
+    core.process_update_query(
+        query_id,
+        url,
+        None,
+        search_sources=["vinted", "ebay"],
+        source_options={"ebay": {"marketplace": "EBAY_FR"}},
+    )
+    assert db.get_query_sources(query_id) == (
+        ["vinted", "ebay"],
+        {"ebay": {"marketplace": "EBAY_FR"}},
+    )
+    assert not db.is_query_seeded(query_id, "vinted")

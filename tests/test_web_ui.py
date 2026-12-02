@@ -87,6 +87,7 @@ def _valid_form(**overrides):
         "ntfy_url": "https://ntfy.sh/",
         "ntfy_topic": "vinted-abc",
         "message_template": "{price}",
+        "ebay_min_interval": "300",
         "user_agents": '["UA"]',
         "default_headers": '{"Accept": "*/*"}',
     }
@@ -144,8 +145,8 @@ def test_add_query_from_builder(client, monkeypatch):
     monkeypatch.setattr(
         web_ui.core,
         "process_query",
-        lambda url, name, labels, countries, words, excluded: added.append(
-            (url, name, labels, countries, words, excluded)
+        lambda url, name, labels, countries, words, excluded, srcs, options: added.append(
+            (url, name, labels, countries, words, excluded, srcs, options)
         )
         or ("Query added.", True),
     )
@@ -155,6 +156,7 @@ def test_add_query_from_builder(client, monkeypatch):
         headers=auth(),
         data={
             "csrf_token": token,
+            "sources": "vinted",
             "domain": "fr",
             "search_text": "air max",
             "brands": '{"id": 53, "title": "Nike"}',
@@ -166,7 +168,8 @@ def test_add_query_from_builder(client, monkeypatch):
         },
     )
     assert response.status_code == 302
-    url, name, labels, countries, words, excluded = added[0]
+    url, name, labels, countries, words, excluded, srcs, options = added[0]
+    assert srcs == ["vinted"] and options["ebay"] == {"marketplace": "EBAY_FR"}
     assert url.startswith("https://www.vinted.fr/catalog?search_text=air+max")
     assert name == "Sneakers" and labels == {53: "Nike"} and countries == []
     assert words == ["3600", "ryzen 5"]
@@ -241,7 +244,12 @@ def test_adding_or_editing_a_search_triggers_a_scrape(client, monkeypatch):
     monkeypatch.setitem(web_ui.app.config, "SCRAPE_NOW", scrape_now)
     monkeypatch.setattr(web_ui.core, "process_query", lambda *a: ("Query added.", True))
     token = _csrf(client)
-    form = {"csrf_token": token, "domain": "fr", "search_text": "ryzen"}
+    form = {
+        "csrf_token": token,
+        "sources": "vinted",
+        "domain": "fr",
+        "search_text": "ryzen",
+    }
     client.post("/add_query", headers=auth(), data=form)
     assert scrape_now.is_set()
     with client.session_transaction() as session:
@@ -270,3 +278,100 @@ def test_items_page_sort_is_whitelisted(client, monkeypatch):
     assert 'value="price_asc" selected' in body
     client.get("/items?sort=evil", headers=auth())
     assert calls == ["price_asc", "newest"]
+
+
+def test_config_never_renders_the_ebay_secret(client, monkeypatch):
+    params = {"ebay_client_id": "My-App-PRD-1", "ebay_client_secret": "PRD-topsecret"}
+    monkeypatch.setattr(web_ui.db, "get_all_parameters", lambda: dict(params))
+    page = client.get("/config", headers=auth()).get_data(as_text=True)
+    assert "My-App-PRD-1" in page
+    assert "PRD-topsecret" not in page
+    assert "ebay_client_secret_clear" in page
+
+
+def test_ebay_secret_is_kept_unless_replaced_or_cleared():
+    values, errors = web_ui.validate_config_form(_valid_form())
+    assert errors == [] and "ebay_client_secret" not in values
+    values, _ = web_ui.validate_config_form(_valid_form(ebay_client_secret="PRD-new1"))
+    assert values["ebay_client_secret"] == "PRD-new1"
+    values, _ = web_ui.validate_config_form(_valid_form(ebay_client_secret_clear="on"))
+    assert values["ebay_client_secret"] == ""
+    _, errors = web_ui.validate_config_form(_valid_form(ebay_client_id="bad id<>"))
+    assert any("Client ID" in e for e in errors)
+
+
+def test_ebay_test_endpoint_reports_missing_configuration(client, monkeypatch):
+    monkeypatch.setattr(
+        web_ui.sources.get("ebay"), "setup_error", lambda: "eBay is not configured"
+    )
+    token = _csrf(client)
+    response = client.post(
+        "/ebay/test", headers={**auth(), "X-CSRF-Token": token}
+    ).get_json()
+    assert response == {"status": "error", "message": "eBay is not configured"}
+
+
+def test_items_page_links_each_source(client, monkeypatch):
+    rows = [
+        (
+            "v1|9|0",
+            "Ryzen",
+            "80.00",
+            "EUR",
+            1,
+            "https://www.vinted.fr/catalog?search_text=r",
+            None,
+            "R",
+            "84.99",
+            True,
+            "ebay",
+            "https://www.ebay.fr/itm/9",
+            "4.99",
+            None,
+        ),
+        (
+            5,
+            "Ryzen V",
+            "70.00",
+            "EUR",
+            1,
+            "https://www.vinted.fr/catalog?search_text=r",
+            None,
+            "R",
+            "73.50",
+            False,
+            "vinted",
+            None,
+            None,
+            "3.50",
+        ),
+    ]
+    monkeypatch.setattr(web_ui.db, "get_items", lambda **kw: rows)
+    monkeypatch.setattr(web_ui.db, "get_queries", list)
+    page = client.get("/items", headers=auth()).get_data(as_text=True)
+    assert "https://www.ebay.fr/itm/9" in page and "View on eBay" in page
+    assert "https://www.vinted.fr/items/5" in page and "View on Vinted" in page
+    assert "+ 4.99 EUR shipping" in page
+    assert "+ 3.50 EUR protection, shipping extra" in page
+
+
+def test_queries_page_shows_sources(client, monkeypatch):
+    url = "https://www.vinted.fr/catalog?search_text=ryzen&order=newest_first"
+    monkeypatch.setattr(web_ui.db, "get_queries", lambda: [(7, url, None, "Ryzen")])
+    monkeypatch.setattr(web_ui.db, "get_brand_labels", dict)
+    monkeypatch.setattr(web_ui.db, "get_seller_countries", dict)
+    monkeypatch.setattr(web_ui.db, "get_required_words", dict)
+    monkeypatch.setattr(web_ui.db, "get_excluded_words", dict)
+    monkeypatch.setattr(
+        web_ui.db,
+        "get_query_sources",
+        lambda: {7: (["vinted", "ebay"], {"ebay": {"marketplace": "EBAY_DE"}})},
+    )
+    monkeypatch.setattr(
+        web_ui.sources.get("ebay"), "setup_error", lambda: "eBay is not configured"
+    )
+    page = client.get("/queries", headers=auth()).get_data(as_text=True)
+    assert "vinted.fr + ebay.de" in page
+    assert 'id="edit7-source-ebay"\n                       checked' in page
+    assert 'value="EBAY_DE"\n                        selected' in page
+    assert "not configured" in page

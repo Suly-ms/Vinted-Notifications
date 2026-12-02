@@ -89,6 +89,8 @@ def test_build_notification(fake_item):
         "price": "25.0 EUR",
         "total": None,
         "brand": "Nike",
+        "source": "vinted",
+        "source_label": "Vinted",
     }
 
 

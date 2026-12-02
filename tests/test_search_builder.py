@@ -8,6 +8,7 @@ import search_builder as sb
 
 
 def form(**fields):
+    fields.setdefault("sources", "vinted")
     data = MultiDict()
     for key, value in fields.items():
         for v in value if isinstance(value, list) else [value]:

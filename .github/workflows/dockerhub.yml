@@ -31,7 +31,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ${{ secrets.DOCKERHUB_USERNAME }}/vinted-notifications
+          images: ${{ secrets.DOCKERHUB_USERNAME }}/deal-watcher
           tags: |
             # tag from the GitHub Release, e.g. v1.2.3
             type=raw,value=${{ github.event.release.tag_name }}
@@ -40,7 +40,7 @@ jobs:
             # add a sha tag for traceability
             type=sha
           labels: |
-            org.opencontainers.image.title=vinted-notifications
+            org.opencontainers.image.title=deal-watcher
             org.opencontainers.image.version=${{ github.event.release.tag_name }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -54,5 +54,5 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/vinted-notifications:buildcache
-          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/vinted-notifications:buildcache,mode=max
+          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/deal-watcher:buildcache
+          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/deal-watcher:buildcache,mode=max

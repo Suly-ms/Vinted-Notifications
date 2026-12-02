@@ -6,8 +6,8 @@ Usage, from the repository root, with DATABASE_URL pointing at the new database:
 
 With Docker Compose, copy the old file into the container first:
 
-    docker compose cp ./data/vinted_notifications.db vinted-notifications:/tmp/old.db
-    docker compose exec vinted-notifications python -m scripts.import_sqlite /tmp/old.db
+    docker compose cp ./data/vinted_notifications.db deal-watcher:/tmp/old.db
+    docker compose exec deal-watcher python -m scripts.import_sqlite /tmp/old.db
 
 Imports queries, items, the allowlist and the settings that still exist in 2.x. Telegram settings and the old
 HTML message template are not imported. Safe to re-run: existing rows are kept.

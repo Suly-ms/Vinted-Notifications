@@ -1,17 +1,33 @@
 {% extends "base.html" %}
 
-{% block title %}Queries - Vinted Notifications{% endblock %}
+{% block title %}Queries - Deal Watcher{% endblock %}
 
 {% macro query_builder(prefix, values, name='') %}
 <div class="query-builder" data-prefix="{{ prefix }}">
     <div class="row g-3">
+        <div class="col-md-12">
+            <span class="form-label d-block mb-1">Search on</span>
+            {% for source in sources %}
+            <div class="form-check form-check-inline">
+                <input class="form-check-input" type="checkbox" name="sources" value="{{ source.name }}"
+                       id="{{ prefix }}-source-{{ source.name }}"
+                       {% if source.name in values.sources %}checked{% endif %}>
+                <label class="form-check-label" for="{{ prefix }}-source-{{ source.name }}">{{ source.label }}</label>
+                {% if source.setup_error %}
+                <small class="text-warning ms-1" title="{{ source.setup_error }}">
+                    <i class="bi bi-exclamation-triangle"></i> not configured</small>
+                {% endif %}
+            </div>
+            {% endfor %}
+        </div>
+
         <div class="col-md-8">
             <label for="{{ prefix }}-search_text" class="form-label">Keywords</label>
             <input type="text" class="form-control" id="{{ prefix }}-search_text" name="search_text"
                    maxlength="200" value="{{ values.search_text }}" placeholder="e.g. nike air max">
         </div>
         <div class="col-md-4">
-            <label for="{{ prefix }}-domain" class="form-label">Vinted country</label>
+            <label for="{{ prefix }}-domain" class="form-label">Vinted site</label>
             <select class="form-select builder-domain" id="{{ prefix }}-domain" name="domain">
                 {% for tld, country, currency in domains %}
                 <option value="{{ tld }}" data-currency="{{ currency }}"
@@ -20,8 +36,24 @@
             </select>
         </div>
 
+        <div class="col-md-8">
+            <div class="form-text mt-0">The price range uses the Vinted site's currency. eBay searches need
+                keywords.</div>
+        </div>
+        <div class="col-md-4">
+            <label for="{{ prefix }}-ebay_marketplace" class="form-label">eBay site</label>
+            <select class="form-select" id="{{ prefix }}-ebay_marketplace" name="ebay_marketplace">
+                {% for marketplace, site, country, currency in ebay_marketplaces %}
+                <option value="{{ marketplace }}"
+                        {% if values.source_options.ebay.marketplace == marketplace %}selected{% endif %}>
+                    {{ site }} ({{ currency }})</option>
+                {% endfor %}
+            </select>
+        </div>
+
         <div class="col-md-8 position-relative">
-            <label for="{{ prefix }}-brand" class="form-label">Brands</label>
+            <label for="{{ prefix }}-brand" class="form-label">Brands <span class="text-muted">(Vinted
+                only)</span></label>
             <input type="text" class="form-control brand-input" id="{{ prefix }}-brand" autocomplete="off"
                    placeholder="Type a brand name, then pick it from the list">
             <div class="list-group brand-suggestions position-absolute w-100 shadow-sm d-none"
@@ -48,8 +80,8 @@
                        aria-label="Maximum price" placeholder="Max" value="{{ values.price_to }}"
                        pattern="\d+([.,]\d{1,2})?">
             </div>
-            <div class="form-text">Max applies to the total: price + buyer protection fee (shipping not
-                included).</div>
+            <div class="form-text">Max applies to the total: Vinted price + buyer protection fee (shipping
+                chosen at checkout); eBay price + cheapest shipping.</div>
         </div>
 
         <div class="col-md-12">
@@ -58,7 +90,7 @@
             <input type="text" class="form-control" id="{{ prefix }}-required_words" name="required_words"
                    maxlength="600" value="{{ values.required_words_text }}"
                    placeholder="e.g. 3600 — separate several words with commas, all must appear">
-            <div class="form-text">Vinted's keyword search is broad: this keeps only listings whose title
+            <div class="form-text">Keyword searches are broad: this keeps only listings whose title
                 contains every word (case and accents ignored).</div>
         </div>
 
@@ -92,7 +124,7 @@
                         ({{ values.seller_countries | join(', ') if values.seller_countries else 'all' }})
                     </span>
                 </summary>
-                <div class="form-text mb-2">Your Vinted already shows sellers from other countries who ship
+                <div class="form-text mb-2">Vinted and eBay already show sellers from other countries who ship
                     to you. Tick countries to keep only those sellers; leave all unticked to keep everyone.
                 </div>
                 <div class="row row-cols-2 row-cols-md-4 g-1">

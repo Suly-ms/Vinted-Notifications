@@ -1,9 +1,12 @@
-# Vinted-Notifications
+# Deal Watcher
 
-A real-time notification system for Vinted listings that works across all Vinted country domains. Get a push
-notification on your phone, through [ntfy](https://ntfy.sh), when an item matching your search is posted.
+> Formerly **Vinted-Notifications**. Renamed in 2.1 when eBay was added: it now watches several marketplaces.
 
-![Vinted-Notifications](https://github.com/user-attachments/assets/f2788511-5a8a-4a8d-8198-a4135081a3d8)
+A real-time notification system for second-hand listings on **Vinted** (every country domain) and **eBay**. Get a
+push notification on your phone, through [ntfy](https://ntfy.sh), when an item matching your search is posted.
+Sources are pluggable: more marketplaces can be added later (see [AGENTS.md](AGENTS.md#adding-a-source)).
+
+![Deal Watcher](https://github.com/user-attachments/assets/f2788511-5a8a-4a8d-8198-a4135081a3d8)
 
 > **Version 2.0** replaces the Telegram bot with ntfy and SQLite with PostgreSQL. To upgrade from 1.x, see
 > [Upgrading from 1.x](#upgrading-from-1x).
@@ -13,9 +16,10 @@ notification on your phone, through [ntfy](https://ntfy.sh), when an item matchi
 ## Features
 
 - **Web UI**: manage queries, filters and settings from your browser, behind a login.
-- **Multi-country**: works on every Vinted domain.
+- **Several marketplaces**: one search runs on Vinted (every domain), eBay (official Browse API, 14 sites), or both.
+  Each listing shows where it comes from.
 - **Push notifications with ntfy**: on the public ntfy.sh server or your own. Each notification shows the item photo and opens the listing.
-- **Search builder**: create searches in the web UI (keywords, country, brands with autocomplete, price, condition), no Vinted link needed.
+- **Search builder**: create searches in the web UI (keywords, sources, country, brands with autocomplete, price, condition), no marketplace link needed.
 - **Seller country allowlist** and **banned words** filters.
 - **Proxy support**: HTTP and SOCKS proxies, either a fixed list or a list fetched from a URL.
 
@@ -26,8 +30,8 @@ notification on your phone, through [ntfy](https://ntfy.sh), when an item matchi
 Prerequisites: Docker with the Compose plugin.
 
 ```bash
-git clone <this repository> vinted-notifications
-cd vinted-notifications
+git clone <this repository> deal-watcher
+cd deal-watcher
 cp .env.example .env
 # Edit .env: set POSTGRES_PASSWORD and WEB_UI_PASSWORD (for example with: openssl rand -hex 24)
 docker compose up -d --build
@@ -68,7 +72,7 @@ Prerequisites: Python 3.12 or later, and a PostgreSQL 14+ database.
 pip install -r requirements.txt
 export DATABASE_URL=postgresql://vinted:secret@localhost:5432/vinted
 export WEB_UI_PASSWORD=choose-one
-python vinted_notifications.py
+python deal_watcher.py
 ```
 
 The schema is created automatically on first start (`migrations/`).
@@ -92,24 +96,38 @@ The schema is created automatically on first start (`migrations/`).
 
 Create searches on the **Queries** page, without leaving the interface:
 
-- **Keywords** and **Vinted country** (vinted.fr, .de, .co.uk…).
-- **Brands**: type a few letters and pick from the suggestions (fetched from Vinted).
-- **Price** range, in the country's currency. The maximum applies to the **total**: price + Vinted's buyer protection fee. Shipping is not included: Vinted only computes it at checkout.
+- **Search on**: Vinted, eBay, or both. eBay needs API keys first (see [eBay](#ebay)).
+- **Keywords**, **Vinted site** (vinted.fr, .de, .co.uk…) and **eBay site** (ebay.fr, .de, .co.uk, .com…).
+- **Brands** (Vinted only): type a few letters and pick from the suggestions (fetched from Vinted).
+- **Price** range, in the Vinted site's currency (pick an eBay site with the same currency). The maximum applies to the **total**:
+  - Vinted: price + buyer protection fee. Shipping is not included: Vinted only computes it at checkout.
+  - eBay: price + cheapest shipping to the eBay site's country.
 - **Title must contain / must not contain** (optional): comma-separated words checked against the listing title (case and accents ignored). "Must not contain" is a per-search banword list, on top of the global banwords.
 - **Condition**: new with tags, new without tags, very good, good, satisfactory.
 - **Seller countries** (optional): your Vinted already lists sellers from other countries who ship to you (a vinted.fr search returns sellers from FR, BE, DE, IT, ES, NL…). Tick countries to keep only those sellers.
 
-A search needs keywords or at least one brand. Saving a search (new or edited) runs it immediately: results appear in **Items** within a few seconds. Listings already online when you create or edit a search are not notified, only new ones.
+A Vinted search needs keywords or at least one brand; an eBay search needs keywords. eBay searches only return fixed-price and best-offer listings that ship to the eBay site's country (no auctions). Saving a search (new or edited) runs it immediately: results appear in **Items** within a few seconds. Listings already online when you create or edit a search are not notified, only new ones.
 
 ### Notification template
 
-The notification title is the item title. The body is built from the template set in **Configuration → Advanced**. Available placeholders: `{title}`, `{price}`, `{fee}` (buyer protection), `{total}` (price + fee, shipping excluded), `{brand}`, `{size}`, `{url}`, `{image}`.
+The notification title is the item title. The body is built from the template set in **Configuration → Advanced**. Available placeholders: `{title}`, `{price}`, `{total}` (what the max price applies to), `{costs}` (what is added to the price, e.g. `+ 0.95 EUR protection, shipping extra` or `+ 4.99 EUR shipping`), `{fee}` (Vinted buyer protection), `{shipping}` (eBay), `{source}` (Vinted, eBay), `{brand}`, `{size}`, `{url}`, `{image}`.
 
 ```text
-💶 {price} + {fee} protection = {total} (+ shipping)
+💶 {total} ({price} {costs})
 🛍️ {brand}
 📏 {size}
+🏪 {source}
 ```
+
+### eBay
+
+eBay searches use the official [Browse API](https://developer.ebay.com/api-docs/buy/browse/overview.html), which is free:
+
+1. Create an account on [developer.ebay.com](https://developer.ebay.com) and create an application (keyset).
+2. Copy the **Production** Client ID (App ID) and Client Secret (Cert ID) to **Configuration → eBay**, save, then click **Test eBay connection**.
+3. Tick **eBay** on your searches.
+
+The default quota is 5,000 calls a day. Each eBay search runs at most every **Search interval per query** seconds (300 s by default, about 17 eBay searches). The secret is never shown again in the web UI.
 
 ### Proxies
 
@@ -127,8 +145,8 @@ Version 2.0 uses PostgreSQL. Import your old SQLite database once:
 
 ```bash
 docker compose up -d --build
-docker compose cp ./data/vinted_notifications.db vinted-notifications:/tmp/old.db
-docker compose exec vinted-notifications python -m scripts.import_sqlite /tmp/old.db
+docker compose cp ./data/vinted_notifications.db deal-watcher:/tmp/old.db
+docker compose exec deal-watcher python -m scripts.import_sqlite /tmp/old.db
 ```
 
 The import copies queries, items, the allowlist and general settings. Then configure ntfy in the web UI. The Telegram settings and the old HTML message template are not imported.

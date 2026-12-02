@@ -50,3 +50,4 @@ docker-compose.yml
 .pytest_cache/
 .ruff_cache/
 tests/
+.claude/

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Items - Vinted Notifications{% endblock %}
+{% block title %}Items - Deal Watcher{% endblock %}
 
 {% block content %}
 <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
@@ -106,10 +106,10 @@
                             </div>
                             {% endif %}
                             <div class="card-body p-3">
-                                <h6 class="card-title mb-2">{{ item.title }} {% if not item.notified %}<span class="badge bg-light text-secondary border ms-1" title="Already online when the search started: stored, not notified">Already online</span>{% endif %}</h6>
+                                <h6 class="card-title mb-2"><span class="badge bg-secondary me-1">{{ item.source_label }}</span>{{ item.title }} {% if not item.notified %}<span class="badge bg-light text-secondary border ms-1" title="Already online when the search started: stored, not notified">Already online</span>{% endif %}</h6>
                                 <p class="card-text mb-1">
                                     <span class="fw-bold text-dark" style="font-size: 1.1rem;">{{ item.price }} {{ item.currency }}</span>
-                                    {% if item.total %}<small class="text-muted d-block">{{ item.total }} {{ item.currency }} with fees, excl. shipping</small>{% endif %}
+                                    {% if item.total %}<small class="text-muted d-block">{{ item.total }} {{ item.currency }} total{% if item.costs %} ({{ item.costs }}){% endif %}</small>{% endif %}
                                 </p>
                                 <p class="card-text small text-muted mb-0">
                                     <i class="bi bi-calendar me-1"></i> {{ item.timestamp }}
@@ -117,7 +117,7 @@
                             </div>
                             <div class="card-footer bg-white p-3">
                                 <a href="{{ item.url }}" target="_blank" class="btn btn-primary w-100">
-                                    <i class="bi bi-box-arrow-up-right me-1"></i> View on Vinted
+                                    <i class="bi bi-box-arrow-up-right me-1"></i> View on {{ item.source_label }}
                                 </a>
                             </div>
                         </div>
@@ -138,6 +138,7 @@
                             <th>Title</th>
                             <th>Price</th>
                             <th>Query</th>
+                            <th>Source</th>
                             <th>Date</th>
                             <th>Actions</th>
                         </tr>
@@ -157,18 +158,19 @@
                                 {% endif %}
                             </td>
                             <td>{{ item.title }} {% if not item.notified %}<span class="badge bg-light text-secondary border ms-1" title="Already online when the search started: stored, not notified">Already online</span>{% endif %}</td>
-                            <td>{{ item.price }} {{ item.currency }}{% if item.total %}<br><small class="text-muted">{{ item.total }} {{ item.currency }} with fees</small>{% endif %}</td>
+                            <td>{{ item.price }} {{ item.currency }}{% if item.total %}<br><small class="text-muted">{{ item.total }} {{ item.currency }} total{% if item.costs %} ({{ item.costs }}){% endif %}</small>{% endif %}</td>
                             <td>{{ item.query|truncate(30) }}</td>
+                            <td><span class="badge bg-secondary">{{ item.source_label }}</span></td>
                             <td>{{ item.timestamp }}</td>
                             <td>
                                 <a href="{{ item.url }}" target="_blank" class="btn btn-sm btn-primary">
-                                    <i class="bi bi-box-arrow-up-right me-1"></i> View on Vinted
+                                    <i class="bi bi-box-arrow-up-right me-1"></i> View on {{ item.source_label }}
                                 </a>
                             </td>
                         </tr>
                         {% else %}
                         <tr>
-                            <td colspan="6" class="text-center">No items found</td>
+                            <td colspan="7" class="text-center">No items found</td>
                         </tr>
                         {% endfor %}
                         </tbody>

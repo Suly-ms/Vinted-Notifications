@@ -1,7 +1,9 @@
-"""Build Vinted searches from form fields, so users never have to copy a link from Vinted.
+"""Build searches from form fields, so users never have to copy a link from a marketplace.
 
-A search is still stored as a canonical Vinted catalog URL (the scraper consumes URLs); this module converts
-between form fields and that URL, and describes it for display.
+A search definition is stored as a canonical Vinted catalog URL (keywords, price, conditions, brands), plus its
+sources (``queries.sources``) and their options (``queries.source_options``). This module converts between form
+fields and that storage, and describes searches for display. Each source (``sources/``) translates the fields into
+its own API request.
 """
 
 import json
@@ -10,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 import core
+import sources
 
 # (top-level domain, country, currency)
 DOMAINS = [
@@ -178,11 +181,9 @@ def parse_form(form):
         if code not in seller_countries:
             seller_countries.append(code)
 
-    if not search_text and not brands:
-        errors.append("Enter keywords or choose at least one brand.")
-
     fields = {
         "domain": domain,
+        "currency": DOMAIN_CURRENCY[domain],
         "search_text": search_text,
         "price_from": price_from,
         "price_to": price_to,
@@ -192,6 +193,25 @@ def parse_form(form):
         "required_words": required_words,
         "excluded_words": excluded_words,
     }
+
+    chosen = []
+    for name in form.getlist("sources"):
+        if name not in sources.SOURCES:
+            errors.append("Unknown source.")
+        elif name not in chosen:
+            chosen.append(name)
+    if not chosen:
+        errors.append("Choose at least one place to search (Vinted, eBay...).")
+    fields["sources"] = [name for name in sources.SOURCES if name in chosen]
+    # Options of every source are kept, so unticking a source and ticking it again remembers them.
+    fields["source_options"] = {
+        name: source.parse_options(form, fields, errors)
+        for name, source in sources.SOURCES.items()
+    }
+    for name in fields["sources"]:
+        errors.extend(
+            sources.SOURCES[name].validate(fields, fields["source_options"][name])
+        )
     return fields, errors
 
 
@@ -218,8 +238,10 @@ def parse_url(
     seller_countries=None,
     required_words=None,
     excluded_words=None,
+    search_sources=None,
+    source_options=None,
 ):
-    """Builder fields for a stored query URL, plus the filters the builder cannot edit (kept as-is)."""
+    """Builder fields for a stored query, plus the filters the builder cannot edit (kept as-is)."""
     brand_labels = brand_labels or {}
     pairs = parse_qsl(urlparse(url).query)
     brands = {}
@@ -237,8 +259,10 @@ def parse_url(
         except InvalidOperation:
             return None
 
-    return {
-        "domain": domain_of(url),
+    domain = domain_of(url)
+    fields = {
+        "domain": domain,
+        "currency": DOMAIN_CURRENCY[domain],
         "search_text": first("search_text"),
         "price_from": price("price_from"),
         "price_to": price("price_to"),
@@ -252,7 +276,18 @@ def parse_url(
         "seller_countries": sorted(seller_countries or []),
         "required_words": list(required_words or []),
         "excluded_words": list(excluded_words or []),
+        "sources": [
+            name
+            for name in (search_sources or sources.DEFAULT_SOURCES)
+            if name in sources.SOURCES
+        ],
     }
+    stored = source_options or {}
+    fields["source_options"] = {
+        name: stored.get(name) or source.default_options(fields)
+        for name, source in sources.SOURCES.items()
+    }
+    return fields
 
 
 def describe(
@@ -261,10 +296,18 @@ def describe(
     seller_countries=None,
     required_words=None,
     excluded_words=None,
+    search_sources=None,
+    source_options=None,
 ):
-    """One-line human summary of a search, e.g. 'nike · Nike, Jordan · 5–20 EUR · New with tags · vinted.fr'."""
+    """One-line human summary of a search, e.g. 'nike · Nike · 5–20 EUR total · New with tags · vinted.fr + ebay.fr'."""
     fields = parse_url(
-        url, brand_labels, seller_countries, required_words, excluded_words
+        url,
+        brand_labels,
+        seller_countries,
+        required_words,
+        excluded_words,
+        search_sources,
+        source_options,
     )
     currency = DOMAIN_CURRENCY[fields["domain"]]
     parts = []
@@ -292,7 +335,12 @@ def describe(
         parts.append("without: " + ", ".join(fields["excluded_words"]))
     if fields["seller_countries"]:
         parts.append("sellers: " + ", ".join(fields["seller_countries"]))
-    parts.append(f"vinted.{fields['domain']}")
+    parts.append(
+        " + ".join(
+            sources.SOURCES[name].describe(fields, fields["source_options"][name])
+            for name in fields["sources"]
+        )
+    )
     return " · ".join(parts)
 
 
@@ -315,6 +363,7 @@ def empty_form_values():
     return form_values(
         {
             "domain": DEFAULT_DOMAIN,
+            "currency": DOMAIN_CURRENCY[DEFAULT_DOMAIN],
             "search_text": "",
             "price_from": None,
             "price_to": None,
@@ -324,5 +373,10 @@ def empty_form_values():
             "seller_countries": [],
             "required_words": [],
             "excluded_words": [],
+            "sources": list(sources.DEFAULT_SOURCES),
+            "source_options": {
+                name: source.default_options({"domain": DEFAULT_DOMAIN})
+                for name, source in sources.SOURCES.items()
+            },
         }
     )
