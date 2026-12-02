@@ -15,9 +15,8 @@ notification on your phone, through [ntfy](https://ntfy.sh), when an item matchi
 - **Web UI**: manage queries, filters and settings from your browser, behind a login.
 - **Multi-country**: works on every Vinted domain.
 - **Push notifications with ntfy**: on the public ntfy.sh server or your own. Each notification shows the item photo and opens the listing.
-- **Multiple queries**: paste any Vinted search URL, filters included.
+- **Search builder**: create searches in the web UI (keywords, country, brands with autocomplete, price, condition), no Vinted link needed.
 - **Seller country allowlist** and **banned words** filters.
-- **RSS feed** for any RSS reader.
 - **Proxy support**: HTTP and SOCKS proxies, either a fixed list or a list fetched from a URL.
 
 ---
@@ -42,9 +41,9 @@ Then:
    - Click **Send test notification** to check the setup.
 3. In the [ntfy app](https://ntfy.sh/docs/subscribe/phone/) (Android, iOS or web), subscribe to the same server and topic.
 4. Start **ntfy Notifications** from the dashboard, and enable **Auto Start** so it starts with the app.
-5. Add a query: paste a Vinted search URL in **Queries**.
+5. Create a search in **Queries**: keywords, brands, price, condition.
 
-The web UI and the RSS feed are published on `127.0.0.1` only. For remote access, read [SECURITY.md](SECURITY.md).
+The web UI is published on `127.0.0.1` only. For remote access, read [SECURITY.md](SECURITY.md).
 
 ### Environment variables
 
@@ -54,8 +53,9 @@ The web UI and the RSS feed are published on `127.0.0.1` only. For remote access
 | `WEB_UI_USERNAME` | `admin` | Web UI login |
 | `WEB_UI_PASSWORD` | random, printed at startup | Web UI password. **Set it.** |
 | `FLASK_SECRET_KEY` | random per start | Keeps web sessions valid across restarts |
-| `BIND_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | Address of the web UI and RSS servers |
-| `WEB_UI_PORT` | `8000` | Web UI port |
+| `BIND_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | Address of the web UI server |
+| `WEB_UI_PORT` | `8000` | Web UI port inside the container |
+| `WEB_UI_HOST_PORT` | `8000` | Host port of the web UI (Compose). Change it if 8000 is taken. |
 | `DB_POOL_MAX_SIZE` | `5` | Connections per process |
 
 ---
@@ -81,36 +81,35 @@ The schema is created automatically on first start (`migrations/`).
 
 | Page | Purpose |
 | --- | --- |
-| Dashboard | Status, statistics, recent items, start/stop ntfy and RSS |
-| Queries | Add, rename, edit and remove Vinted search URLs |
+| Dashboard | Status, statistics, recent items, start/stop ntfy |
+| Queries | Create, edit and remove searches (keywords, country, brands, price, condition) |
 | Items | Browse the items found, filtered by query |
 | Allowlist | Restrict notifications to sellers from given countries (ISO 3166 codes, e.g. `FR`) |
-| Configuration | ntfy, RSS, refresh delay, banned words, proxies, message template |
+| Configuration | ntfy, refresh delay, banned words, proxies, message template |
 | Logs | Application logs |
 
-### Queries
+### Searches
 
-Paste a full Vinted search URL. Filters are kept:
+Create searches on the **Queries** page, without leaving the interface:
 
-```text
-https://www.vinted.fr/catalog?search_text=nike%20shoes&price_to=50&currency=EUR&brand_ids[]=53
-```
+- **Keywords** and **Vinted country** (vinted.fr, .de, .co.uk…).
+- **Brands**: type a few letters and pick from the suggestions (fetched from Vinted).
+- **Price** range, in the country's currency. The maximum applies to the **total**: price + Vinted's buyer protection fee. Shipping is not included: Vinted only computes it at checkout.
+- **Title must contain / must not contain** (optional): comma-separated words checked against the listing title (case and accents ignored). "Must not contain" is a per-search banword list, on top of the global banwords.
+- **Condition**: new with tags, new without tags, very good, good, satisfactory.
+- **Seller countries** (optional): your Vinted already lists sellers from other countries who ship to you (a vinted.fr search returns sellers from FR, BE, DE, IT, ES, NL…). Tick countries to keep only those sellers.
 
-Brand pages such as `https://www.vinted.fr/brand/53-nike` also work. Only Vinted domains are accepted.
+A search needs keywords or at least one brand. Saving a search (new or edited) runs it immediately: results appear in **Items** within a few seconds. Listings already online when you create or edit a search are not notified, only new ones.
 
 ### Notification template
 
-The notification title is the item title. The body is built from the template set in **Configuration → Advanced**. Available placeholders: `{title}`, `{price}`, `{brand}`, `{size}`, `{url}`, `{image}`.
+The notification title is the item title. The body is built from the template set in **Configuration → Advanced**. Available placeholders: `{title}`, `{price}`, `{fee}` (buyer protection), `{total}` (price + fee, shipping excluded), `{brand}`, `{size}`, `{url}`, `{image}`.
 
 ```text
-💶 {price}
+💶 {price} + {fee} protection = {total} (+ shipping)
 🛍️ {brand}
 📏 {size}
 ```
-
-### RSS feed
-
-Enable it in the web UI, then subscribe to <http://localhost:8080>. It keeps the last *Maximum Items* notifications in memory.
 
 ### Proxies
 

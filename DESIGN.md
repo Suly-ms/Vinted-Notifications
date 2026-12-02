@@ -18,21 +18,23 @@ Non-goals: multi-user support, purchasing automation, and an official Vinted API
                  ┌──────────────┐  items_queue  ┌────────────────┐ new_items_queue ┌────────────┐
  Vinted API ◄────│   scraper    │──────────────►│ item_extractor │────────────────►│ dispatcher │
                  │ loop, sleeps │ (list[Item],  │ dedupe, filter,│ notification    └─────┬──────┘
-                 │ refresh delay│   query_id)   │ store, format  │ dicts                 │ only to running plugins
-                 └──────────────┘               └────────────────┘            ┌──────────┴──────────┐
-                                                                              ▼ (bounded 1000)      ▼ (bounded 1000)
-                                                                     ┌────────────────┐     ┌──────────────┐
-                                                                     │ ntfy sender    │     │  RSS server  │
-                                                                     │ → ntfy server  │     │ :8080        │
-                                                                     └────────────────┘     └──────────────┘
+                 │ refresh delay│   query_id)   │ store, format  │ dicts                 │ only if ntfy runs
+                 └──────────────┘               └────────────────┘                       │
+                                                                                         ▼ (bounded 1000)
+                                                                                ┌────────────────┐
+                                                                                │ ntfy sender    │
+                                                                                │ → ntfy server  │
+                                                                                └────────────────┘
  ┌──────────────────┐                               ┌────────────────────┐
  │ web UI :8000     │── writes parameters ─────────►│ PostgreSQL         │◄── every process (own pool)
  │ waitress + Basic │                               └────────────────────┘
  └──────────────────┘
         ▲
         └── the main process (Supervisor) runs every 5 s: it restarts dead core processes and starts or
-            stops the ntfy and RSS plugins according to the `*_process_running` parameters.
+            stops the ntfy plugin according to the `ntfy_process_running` parameter.
 ```
+
+Every process receives a `multiprocessing.Event` and returns when it is set; none exits while blocked on a queue. A process killed inside `Queue.get()` would leave the queue locked, so when a process ends abnormally (crash, kill, stop timeout) the supervisor replaces every queue it touched and restarts the processes attached to them.
 
 | Process | Target | Lifecycle |
 | --- | --- | --- |
@@ -41,33 +43,32 @@ Non-goals: multi-user support, purchasing automation, and an official Vinted API
 | dispatcher | `dispatcher_function` | Core, restarted if it dies |
 | web UI | `web_ui_plugin.web_ui.web_ui_process` (waitress) | Core, restarted if it dies |
 | ntfy | `ntfy_plugin.ntfy.ntfy_process` | Plugin, follows `ntfy_process_running` |
-| RSS | `rss_feed_plugin.rss_feed.rss_feed_process` (waitress) | Plugin, follows `rss_process_running` |
 
-Control is indirect. The web UI never touches processes. It flips the `ntfy_process_running` and `rss_process_running` parameters, and the supervisor acts on them within 5 s. At startup both flags are reset to their "Auto Start" setting (`*_enabled`). All child processes are daemons; `SIGTERM` (from `docker stop`) shuts everything down cleanly.
+Control is indirect. The web UI never touches processes. It flips the `ntfy_process_running` parameter, and the supervisor acts on it within 5 s. At startup the flag is reset to the "Auto Start" setting (`ntfy_enabled`). All child processes are daemons; `SIGTERM` (from `docker stop`) shuts everything down cleanly.
 
 ## Item pipeline
 
+0. **Build the search** (`search_builder.py`): the Queries page turns keywords, country, brands, price range and condition into a canonical Vinted catalog URL. Brand suggestions come from `GET /api/brands`, which proxies `https://www.vinted.<tld>/api/v2/brands?keyword=` (cached 1 h). Brand names are stored in `queries.brand_labels`. Filters the builder does not manage (from older queries) are kept when editing.
 1. **Validate and normalise the query** (`core.normalize_query`):
    - Accept only `http(s)://[www.]vinted.<tld>` URLs, without port or credentials.
    - Convert brand pages to `/catalog?brand_ids[]=`.
    - Force `order=newest_first`, and strip `time`, `search_id`, `page` and `disabled_personalization`.
    - The canonical URL is unique in `queries`.
-2. **Scrape** (`Items.search`):
-   - Set the `Host` header to the query's domain, translate the web URL into `/api/v2/catalog/items` params, and fetch `items_per_query` items.
-   - On 401/403/404 the requester refreshes cookies (HEAD on the home page) up to 3 times, then resets the session once.
-   - Every request has a timeout. Malformed listings are skipped.
-3. **Pre-filter**: keep items whose photo timestamp falls within the "new" window. The window is the larger of 20 minutes and two refresh cycles.
-4. **Filter** (`core.clear_item_queue`), oldest first. An exception on one item is logged and does not affect the others.
-   1. Skip if the item is not newer than the query's `last_item` timestamp.
-   2. Skip if the item ID is already stored (it matched another query).
-   3. Skip if the allowlist is set and the seller's country is known and not in it. Seller countries are cached in an LRU of 5,000 entries.
-   4. Skip if the title contains a banword (case-insensitive substring; the list is stored `|||`-separated).
-5. **Store** the item (`INSERT … ON CONFLICT DO NOTHING`, which also advances `last_item` monotonically).
-   - Only a real insert produces a notification dict (`core.build_notification`): `title`, `message` (from `message_template`), `url`, `photo_url`, `price`, `brand`.
-6. **Dispatch** the notification to the queue of each plugin that is running. When a queue is full, the notification is dropped and logged.
-7. **Deliver:**
-   - **ntfy:** JSON publish to the server root with title, message, click URL, a "view" action and the photo as attachment URL. An optional bearer token is sent. Network errors, 429 and 5xx are retried with exponential backoff (6 attempts, honouring `Retry-After`).
-   - **RSS:** a ring buffer of `rss_max_items` entries. The feed is regenerated on each request.
+2. **Scrape** (`Items.search`), once per `query_refresh_delay`, or immediately when the web UI saves a search (shared `scrape_now` Event set by the web process, waited on by the scraper):
+   - The requester starts each cycle with a fresh anonymous session: it loads the website home page to get the `access_token_web` cookie and the `X-Anon-Id`. A long-lived session keeps receiving frozen results.
+   - It calls `https://api.vinted.<tld>/svc-catalogue/items` with the `Cookie`, `X-Anon-Id`, `Origin`, `Locale` and `Platform` headers, and with filters mapped to `attribute_ids[...]` plus `time=now`.
+   - On 401/403 it refreshes the session once. On 404 for vinted.com it tries the alternate API host.
+   - Promoted listings and malformed listings are dropped. Every request has a timeout.
+   - The API returns no listing timestamp since September 2026, and `newest_first` is not in id order.
+3. **Detect new listings** (`core.clear_item_queue`): a listing is new when its id is absent from `seen_items` for that query. The first batch of a query only fills `seen_items`, without notifications. Every scraped id is then marked seen. Ids not seen for 30 days are pruned. Vinted refreshes results in batches, often more than 20 at once, hence the default of 96 items per query.
+4. **Filter** the new listings, oldest first. An exception on one item is logged and does not affect the others.
+   1. Skip if the item ID is already stored (it matched another query).
+   2. Skip if the search has a maximum price and the item's total (price + buyer protection fee, from `total_item_price`/`service_fee`) exceeds it. Vinted is asked for items up to that price, so the total check only removes items pushed over budget by the fee. Shipping is not exposed by the catalogue and is not counted.
+   3. Skip if the title contains a banword (case-insensitive substring; the list is stored `|||`-separated).
+   4. Skip if the global allowlist or the search's `seller_countries` is set and the seller's known country is not in it. Seller countries come from `/api/v2/users/{id}` on the session's site and are cached in an LRU of 5,000 entries. Unknown countries pass.
+5. **Store** the item (`INSERT … ON CONFLICT DO NOTHING`). Only a real insert produces a notification dict (`core.build_notification`): `title`, `message` (from `message_template`), `url`, `photo_url`, `price`, `brand`.
+6. **Dispatch** the notification to the ntfy queue if ntfy is running. When a queue is full, the notification is dropped and logged.
+7. **Deliver** to ntfy: JSON publish to the server root with title, message, click URL, a "view" action and the photo as attachment URL. An optional bearer token is sent. Network errors, 429 and 5xx are retried with exponential backoff (6 attempts, honouring `Retry-After`).
 
 ## Data model
 
@@ -75,8 +76,9 @@ PostgreSQL. The schema is defined in `migrations/` and applied by `db.run_migrat
 
 | Table | Columns | Notes |
 | --- | --- | --- |
-| `queries` | `id` BIGSERIAL PK, `query` TEXT UNIQUE, `query_name`, `last_item` BIGINT (unix ts), `created_at` | |
-| `items` | `id` PK, `item` BIGINT UNIQUE (Vinted ID), `title`, `price` NUMERIC(12,2), `currency`, `timestamp` BIGINT, `photo_url`, `query_id` FK → `queries` ON DELETE CASCADE | Indexes on `timestamp` and `(query_id, timestamp)` |
+| `queries` | `id` BIGSERIAL PK, `query` TEXT UNIQUE, `query_name`, `last_item` (legacy), `seeded_at`, `brand_labels` JSONB, `seller_countries` TEXT[], `created_at` | `seeded_at` NULL = first scrape pending; reset when the URL changes |
+| `seen_items` | `query_id` FK ON DELETE CASCADE, `item`, `seen_at`; PK (`query_id`, `item`) | Ids returned by each query's searches; pruned after 30 days |
+| `items` | `id` PK, `item` BIGINT UNIQUE (Vinted ID), `title`, `price` NUMERIC(12,2), `service_fee`, `total_price`, `currency`, `timestamp` BIGINT, `photo_url`, `query_id` FK → `queries` ON DELETE CASCADE | Indexes on `timestamp` and `(query_id, timestamp)` |
 | `allowlist` | `country` CHAR(2) PK, `CHECK ^[A-Z]{2}$` | Empty means all countries are allowed |
 | `parameters` | `key` PK, `value` TEXT | Runtime configuration and process flags, stored as strings (`"True"`/`"False"`) |
 | `schema_migrations` | `version` PK, `name`, `applied_at` | Managed by the migration runner |
@@ -84,7 +86,6 @@ PostgreSQL. The schema is defined in `migrations/` and applied by `db.run_migrat
 Notable parameters:
 
 - `ntfy_enabled`, `ntfy_url`, `ntfy_topic` (random at creation), `ntfy_token`, `ntfy_priority`
-- `rss_enabled`, `rss_port`, `rss_max_items`
 - `items_per_query`, `query_refresh_delay`, `banwords`
 - `proxy_list`, `proxy_list_link`, `check_proxies`
 - `message_template`, `user_agents` (JSON array), `default_headers` (JSON object), `github_url`
@@ -115,5 +116,5 @@ See [SECURITY.md](SECURITY.md).
 | One process per concern, supervised | Isolation: a slow ntfy server cannot stall scraping; a crash is restarted | Work in flight in a crashed process is lost |
 | `spawn` start method | Same behaviour on Python 3.12–3.14 and every OS; no inherited DB connections | Slower process start, targets must be picklable |
 | Vendored `pyVintedVN` | Full control over headers, cookies and proxies | Breaks whenever Vinted changes its private API |
-| Photo timestamp as "created at" | The catalog API exposes no listing creation date | Re-uploaded photos can resurface old items |
+| "Never seen in this query" as "new" | The catalogue API exposes no listing date, and sort order does not follow ids | A bumped old listing is notified once |
 | waitress instead of the Werkzeug dev server | Production-grade WSGI server, pure Python | None significant |

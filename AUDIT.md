@@ -1,177 +1,109 @@
 # Audit du dépôt Vinted-Notifications
 
 - Date : 2026-12-02
-- Version auditée : `1.0.5.4` (commit `4e3ff4f`)
-- Périmètre : tout le code Python, les templates de l'interface web, le Dockerfile, docker-compose et la CI GitHub Actions.
-- Méthode : lecture statique du code. Aucun test dynamique n'a été lancé, et aucun test automatisé n'existe dans le dépôt.
+- Version auditée : `2.0.0` (branche `refactor/ntfy-postgres-audit`, commit `2c1dcc6`)
+- Audit précédent (v1.0.5.4) : dans l'historique git, fichier `AUDIT.md` du commit `2c1dcc6`. Tous ses points sont corrigés, sauf ceux repris ci-dessous.
+- Périmètre : code Python, templates, Dockerfile, docker-compose, CI GitHub Actions, migrations.
+- Méthode : relecture du code, puis vérifications réelles :
+  - `ruff`, `black` et `pip-audit` ;
+  - 70 tests `pytest`, dont l'intégration PostgreSQL 18 ;
+  - test de bout en bout avec `docker compose` et un serveur ntfy local ;
+  - script de reproduction pour le bug D1.
 
 Échelle de sévérité : **Critique** > **Haute** > **Moyenne** > **Basse**.
 
 ---
 
-## 0. Statut des corrections (v2.0.0, branche `refactor/ntfy-postgres-audit`)
+## 0. Ce qui ne marche pas
 
-Les sections 1 à 3 décrivent l'état de la version 1.0.5.4. Leurs références de lignes renvoient à cette version. La v2.0.0 remplace aussi le bot Telegram par ntfy et SQLite par PostgreSQL.
+Constaté en exécutant l'application, pas seulement en lisant le code.
 
-Vérifications faites :
+> **Mise à jour du 2026-12-02 : D1 et D2 sont corrigés** (non commité, sur la branche `refactor/ntfy-postgres-audit`).
+>
+> - **D1** : la recherche passe par `https://api.vinted.<tld>/svc-catalogue/items`.
+>   - Session anonyme : cookie `access_token_web` + en-tête `X-Anon-Id`, obtenus en chargeant la page d'accueil.
+>   - Filtres renommés en `attribute_ids[...]`, `time=now` envoyé, items sponsorisés ignorés.
+>   - L'API ne fournit plus d'horodatage : un item est « nouveau » si son id n'a jamais été vu pour cette requête (table `seen_items`, migration `002`). La première passe d'une requête enregistre les annonces existantes sans notifier.
+>   - Vinted renouvelle ses résultats par paliers, souvent avec plus de 20 nouveautés d'un coup : `items_per_query` passe par défaut à 96 (le maximum).
+>   - Vérifié en réel sur vinted.fr : 80 notifications ntfy reçues (titre, prix, marque, taille, lien, photo), et l'allowlist pays fonctionne.
+> - **D2** :
+>   - Les processus s'arrêtent par `multiprocessing.Event` et ne quittent jamais pendant un `Queue.get()`.
+>   - Si un processus meurt anormalement (crash, kill, délai d'arrêt dépassé), le superviseur remplace les files qu'il touchait et redémarre les processus qui y sont attachés.
+>   - Vérifié par 4 tests (cycles Stop/Start, processus tué en plein `get()`, processus qui ignore l'arrêt) et en réel : Stop/Start ntfy, puis 20 nouvelles notifications reçues.
+>   - Arrêt du conteneur propre en ~1 s (`stop_grace_period: 40s` ajouté au compose).
+>
+> **RSS supprimé** (à la demande, le 2026-12-02) : D3, S4 et F4 n'ont plus d'objet. Les paramètres `rss_*` sont supprimés par la migration `003`, et `feedgen` est retiré.
+>
+> **Constructeur de recherche** (2026-12-02) : les recherches se créent dans l'interface (mots-clés, pays, marques avec autocomplétion, prix, état). Le collage d'URL Vinted est supprimé. L'autocomplétion utilise `www.vinted.<tld>/api/v2/brands` (non documenté, vérifié en réel). Les filtres marque, état et prix ont été vérifiés en réel sur vinted.fr.
+>
+> **Frais et pays vendeurs** (2026-12-02) : le prix max d'une recherche s'applique au total (prix + frais de protection acheteur, lus dans `total_item_price`/`service_fee`). La livraison n'est pas exposée par Vinted et n'est pas comptée. Filtre « pays des vendeurs » par recherche. Bug corrigé : la recherche du pays vendeur renvoyait 401 quand la session était sur un autre site que vinted.fr.
+>
+> Le tableau ci-dessous décrit l'état **avant** ces correctifs. D4 et D5 restent ouverts.
 
-- `ruff` et `black` passent ;
-- 70 tests `pytest`, dont l'intégration PostgreSQL 18, passent ;
-- `pip-audit` ne trouve aucune vulnérabilité connue ;
-- test de bout en bout avec `docker compose` et un serveur ntfy local : authentification, CSRF, sauvegarde de la config, notification ntfy reçue, arrêt propre.
+| # | Sévérité | Problème | Constat | Effet |
+| --- | --- | --- | --- | --- |
+| D1 | **Critique** | **Le scraping Vinted ne renvoie aucun item.** | `GET https://www.vinted.fr/api/v2/catalog/items` renvoie **404** (page HTML), avec les en-têtes de la v1 comme avec ceux de la v2. Les cookies de session (`access_token_web`, `_vinted_fr_session`, `__cf_bm`…) sont pourtant obtenus normalement. Endpoint défini dans `pyVintedVN/settings.py:3`. | Aucune notification. L'application tourne « à vide » : `Error scraping query N: HTTPError('404 …')` à chaque cycle. Ce n'est pas une régression de la v2 : l'API privée de Vinted a changé. |
+| D2 | **Haute** | **Après un Stop puis Start de ntfy ou du RSS, plus aucune notification n'est livrée.** | Reproduit 5 fois sur 5 : un consommateur arrêté par `terminate()` pendant `Queue.get(timeout=1)` laisse le verrou de lecture de la `multiprocessing.Queue` acquis. Le processus relancé ne lit alors plus jamais la file. Code : `vinted_notifications.py:158-161` (`_stop` → `terminate()`), files créées une seule fois en `:131-132`. | Le bouton Stop/Start du tableau de bord casse les notifications **sans aucune erreur** jusqu'au redémarrage du conteneur. Même risque quand le superviseur relance un processus cœur mort brutalement (`:182`) : `item_extractor` et `dispatcher` consomment aussi des files. |
+| D3 | ~~Moyenne~~ Sans objet (RSS supprimé) | Changer le port RSS n'a pas d'effet visible. | `rss_port` n'est lu qu'au démarrage du processus RSS (`rss_feed_plugin/rss_feed.py:80`). Le compose ne publie que `8080` (`docker-compose.yml:35`). | Le nouveau port n'est appliqué qu'après Stop/Start (qui déclenche D2), et il reste inaccessible sous Docker. Sur ta machine, le port 8080 de l'hôte est déjà pris par un autre service, donc `docker compose up` échoue tel quel. |
+| D4 | Moyenne | Import SQLite jamais exécuté. | `scripts/import_sqlite.py` n'a aucun test et n'a pas été lancé sur une vraie base 1.x. | Migration des données existantes non garantie. |
+| D5 | Basse | Dépôt pas encore poussé sur Gitea. | Le connecteur Gitea MCP répond 502, et l'URL du dépôt n'a pas été fournie. | Le code n'existe qu'en local, sur la branche `refactor/ntfy-postgres-audit`. |
 
-| # | Statut | Correction |
-| --- | --- | --- |
-| S1 | Corrigé | Auth HTTP Basic obligatoire (mot de passe aléatoire affiché sur stdout s'il n'est pas défini). Bind `127.0.0.1` par défaut, ports compose sur loopback. Token ntfy jamais renvoyé au navigateur. |
-| S2 | Corrigé | Token CSRF par session sur tous les POST (formulaire ou en-tête `X-CSRF-Token`). Cookie `SameSite=Strict`. |
-| S3 | Supprimé | Bot Telegram retiré. ntfy est en envoi seul : aucune commande entrante. |
-| S4 | Corrigé | Logs et banwords insérés via `textContent`. Alertes JS en texte. CSP stricte. |
-| S5 | Supprimé | `get_query_id_by_rowid` retiré. Tout le SQL est paramétré (`%s`). |
-| S6 | Corrigé | ntfy reçoit du texte brut en JSON, donc plus d'injection HTML. Le flux RSS est échappé par feedgen (testé). |
-| S7 | Corrigé | Lien de liste de proxys limité à http(s), derrière l'auth et le CSRF. URL de requête limitée aux domaines Vinted, ce qui empêche aussi d'envoyer des cookies vers un autre hôte. |
-| S8 | Corrigé | waitress pour l'UI et le RSS. |
-| S9 | Corrigé | Dépendances épinglées. Bootstrap 5.3.9 servi en local. Images Docker épinglées par digest. Actions épinglées par SHA. `permissions:` ajouté. Build local au lieu de `latest`. Dependabot couvre aussi Docker. |
-| F1 | Corrigé | try/except dans toutes les boucles, et superviseur qui relance tout processus mort. |
-| F2 | Corrigé | `rss_max_items` converti en entier. Buffer circulaire `deque(maxlen)` (testé). |
-| F3 | Supprimé | Code Telegram retiré. `core.query_display_name` gère tous les cas. |
-| F4 | Atténué | ntfy réessaie 6 fois avec backoff exponentiel. Une notification n'est perdue qu'après ~1 min d'indisponibilité du serveur, et c'est logué. |
-| F5 | Corrigé | Le dispatcher n'alimente que les plugins actifs. Files bornées à 1000. |
-| F6 | Corrigé | Fenêtre « nouveau » = max(20 min, 2 cycles). |
-| F7 | Corrigé | Item sans photo ignoré proprement (testé). |
-| F8 | Corrigé | try/except par requête. |
-| F9 | Corrigé | Timeouts sur tous les appels HTTP. |
-| F10 | Corrigé | Vérification de version en cache 6 h, timeout de 5 s. |
-| F11 | Corrigé | Proxy sans schéma traité en `http://` pour les deux clés. Support SOCKS via PySocks. |
-| F12 | Corrigé | Validation complète du formulaire de config (bornes, JSON, URL, modèle de message). Rien n'est enregistré si une erreur est détectée. |
-| F13 | Corrigé | PostgreSQL avec un pool par processus. Les erreurs remontent au lieu de renvoyer `None`. |
-| F14 | Corrigé | Migrations numérotées, enregistrées dans `schema_migrations`, appliquées en une transaction sous verrou consultatif. |
-| F15, F16 | Supprimé | Code Telegram retiré. |
-| F17 | Corrigé | Payload structuré : le RSS utilise le vrai titre. |
-| F18 | Corrigé | Logs parsés une fois par version du fichier (mtime/taille). Paramètres bornés. |
-| F19 | Corrigé | `limit` borné à 1–500. Filtre par requête via son id (la sélection du filtre est aussi corrigée). |
-| F20 | Corrigé | Allowlist lue une fois par lot. Pays des vendeurs en cache LRU. |
-| Obsolescence | Corrigé | Python 3.13 (image), CI sur 3.12/3.13/3.14, `spawn` explicite. Bootstrap 5.3.9 et icons 1.13.2. APScheduler et python-telegram-bot supprimés. Clé `version:` du compose retirée. User-Agents mis à jour. Schéma initial à jour. |
+Correctifs proposés :
 
-### Point ouvert : API Vinted
-
-Pendant le test de bout en bout du 2026-12-02, `GET https://www.vinted.fr/api/v2/catalog/items` a renvoyé **404**, avec les en-têtes de la v1 comme avec ceux de la v2. Les cookies de session sont pourtant obtenus normalement. Ce n'est pas une régression du refactor : l'endpoint privé utilisé par `pyVintedVN` semble avoir changé côté Vinted.
-
-Tant que ce n'est pas résolu, le scraping ne remonte aucun item. L'erreur est loguée à chaque cycle, et le reste de l'application fonctionne. À faire : identifier le nouvel endpoint (inspecter les requêtes réseau de la page catalogue dans un navigateur, ou consulter l'upstream), puis adapter `pyVintedVN/settings.py` et `Items.parse_url`.
+- **D1** : relever le nouvel endpoint dans l'onglet réseau d'un navigateur sur la page catalogue, puis adapter `Urls` et `Items.parse_url`. Ajouter un test de contrat qui échoue si l'API renvoie autre chose que du JSON contenant `items`.
+- **D2** : ne plus tuer les consommateurs. Passer un `multiprocessing.Event` d'arrêt que la boucle vérifie entre deux `get(timeout=1)`, avec `join(timeout)`, et `terminate()` seulement en dernier recours. En plus, recréer la file du plugin à chaque redémarrage : le dispatcher la reçoit alors via une file de contrôle, ou on passe à une architecture mono-processus asyncio.
+- **D3** : publier un port RSS fixe dans le conteneur, rendre `rss_port` non modifiable sous Docker, et relancer le processus RSS quand le port change (après correction de D2).
 
 ---
 
 ## 1. Sécurité
 
-### S1 — Interface web sans authentification, exposée sur toutes les interfaces (Critique)
+| # | Sévérité | Emplacement | Problème | Correctif |
+| --- | --- | --- | --- | --- |
+| S1 | Moyenne | `web_ui_plugin/web_ui.py:81` | **HTTP Basic sur HTTP en clair.** Le mot de passe circule en base64 à chaque requête. Correct sur `127.0.0.1`, mais dangereux si quelqu'un publie le port 8000 sur le réseau sans TLS. | Documenté dans SECURITY.md. Ajouter un service Caddy optionnel (TLS automatique) dans le compose, ou refuser les requêtes non-loopback sans `X-Forwarded-Proto: https`. |
+| S2 | Moyenne | `web_ui_plugin/web_ui.py:81` | **Aucune limitation des tentatives de connexion.** Le mot de passe peut être forcé par essais successifs si l'UI est exposée. | Compteur d'échecs par IP avec délai croissant, ou délégation à un reverse proxy (fail2ban, Crowdsec). |
+| S3 | Basse | `web_ui_plugin/web_ui.py:59` | La CSP autorise `'unsafe-inline'` pour les scripts (scripts inline dans les templates). Une future faille d'injection HTML redeviendrait exploitable. | Sortir le JS dans `static/js/*.js`, puis CSP `script-src 'self'`. |
+| S4 | ~~Basse~~ Sans objet (RSS supprimé) | `rss_feed_plugin/rss_feed.py:79` | Flux RSS sans authentification. Il révèle les recherches et les articles suivis. | Token secret dans l'URL du flux (`/?token=…`) vérifié en temps constant. |
+| S5 | Basse | `ntfy_plugin/ntfy.py:63` | Sur ntfy.sh public, la confidentialité repose sur le nom du topic (20 caractères hex aléatoires, ~80 bits). Correct, mais le serveur public voit tout le contenu. | Recommander un serveur auto-hébergé ou un token avec topic réservé (déjà dans SECURITY.md). |
+| S6 | Basse | `db.py:22-23` | Identifiants par défaut `vinted:vinted@localhost` dans le code, si `DATABASE_URL` est absente. | Échouer au démarrage si `DATABASE_URL` n'est pas définie. |
+| S7 | Basse | `vinted_notifications.py:205-211` | Sans `WEB_UI_PASSWORD`, le mot de passe généré est affiché sur stdout, donc dans `docker logs`. Le compose impose la variable, mais une exécution hors Docker l'affiche. | Acceptable, et documenté. Option : l'écrire dans un fichier `0600`. |
+| S8 | Basse | `proxies.py:42` | `proxy_list_link` peut viser un service interne en http(s) (SSRF limité, réponse non renvoyée, derrière auth et CSRF). | Refuser les IP privées et loopback après résolution DNS. |
+| S9 | Basse | `pyVintedVN/requester.py:96`, `ntfy_plugin/ntfy.py:87` | 200 caractères des réponses Vinted et ntfy sont écrits dans les logs (affichés sans risque, en texte). | Limiter à la ligne de statut, ou passer au niveau DEBUG. |
+| S10 | Basse | `web_ui_plugin/web_ui.py:42` | Sans `FLASK_SECRET_KEY`, la clé change à chaque redémarrage de l'UI : sessions et tokens CSRF invalidés (erreur 400 sur un formulaire ouvert avant le redémarrage). | Générer et persister la clé en base au premier démarrage. |
 
-- `web_ui_plugin/web_ui.py:540` : `app.run(host="0.0.0.0", port=8000)`.
-- `docker-compose.yml` publie `8000:8000` et `8080:8080` sur toutes les interfaces de l'hôte.
-- Aucune route n'a de login, de token ou de session.
+Bons points vérifiés en réel :
 
-Impact : toute personne qui atteint le port 8000 (LAN, Wi-Fi public, VPS exposé sur Internet) peut :
-
-- lire le **token du bot Telegram** en clair (`config.html:100`, attribut `value`) ;
-- modifier toute la config : chat ID, modèle de message, proxys ;
-- supprimer toutes les requêtes ;
-- lire les logs.
-
-Avec le token, l'attaquant contrôle entièrement le bot.
-
-Correctif :
-
-1. Binder sur `127.0.0.1` par défaut, et dans compose écrire `127.0.0.1:8000:8000`.
-2. Ajouter une authentification (HTTP Basic minimum, mot de passe via variable d'environnement).
-3. Ne jamais renvoyer le token au navigateur : afficher un champ masqué et ne le modifier que s'il est renseigné.
-
-### S2 — Aucune protection CSRF (Haute)
-
-Toutes les routes POST acceptent un simple formulaire : `/update_config`, `/remove_query/all`, `/clear_allowlist`, `/control/...`. Comme il n'y a pas d'authentification, le navigateur n'a même pas besoin d'un cookie.
-
-Impact : n'importe quel site visité par l'utilisateur peut envoyer un POST vers `http://localhost:8000/update_config`. Il peut ainsi changer le chat ID (les notifications partent chez l'attaquant), injecter un proxy contrôlé, ou injecter du HTML (voir S4). Le DNS rebinding rend aussi la lecture possible.
-
-Correctif : Flask-WTF/CSRFProtect, ou au minimum une vérification `Origin`/`Host` sur chaque POST.
-
-### S3 — Bot Telegram ouvert à tous les utilisateurs Telegram (Haute)
-
-`telegram_bot_plugin/telegram_bot.py:45-56` : les handlers ne vérifient pas que `update.effective_chat.id == telegram_chat_id`. Quiconque trouve le nom du bot peut exécuter `/remove_query all`, `/clear_allowlist`, `/add_query <url>`, etc.
-
-Correctif : `filters.Chat(chat_id=int(chat_id))` sur chaque `CommandHandler`.
-
-### S4 — XSS stockée dans l'interface web (Haute)
-
-1. **Page logs** : `logs.html:155` insère `log.message` via `innerHTML` sans échappement. Plusieurs contenus atteignent les logs :
-   - les URL de requêtes (`core.py:303`, `core.py:49`), qui viennent de Telegram (S3) ou du formulaire web (S2) ;
-   - les 500 premiers caractères des réponses HTTP de Vinted (`pyVintedVN/requester.py:141-145`).
-
-   Une requête `https://www.vinted.fr/catalog?search_text=<img src=x onerror=...>` exécute donc du JS dans le navigateur de l'admin.
-2. **Banwords** : `config.html:428` construit les tags avec `innerHTML` à chaque chargement de la page. Une banword injectée via CSRF (S2) devient une XSS persistante.
-
-Correctif : utiliser `textContent` et `createElement` au lieu de `innerHTML` pour toute donnée.
-
-### S5 — Injection SQL via Telegram (Moyenne)
-
-`db.py:165` : `f"... WHERE rn={rowid}"`, où `rowid` est l'argument brut de `/remove_query`. Un seul token sans espace suffit (`1/**/OR/**/...`). SQLite n'exécute qu'un seul statement, donc l'impact se limite à de l'injection booléenne aveugle. Elle reste exploitable par n'importe qui à cause de S3.
-
-Correctif : requête paramétrée `WHERE rn=?`, et valider `isdigit()` avant l'appel.
-
-### S6 — Injection HTML dans les messages Telegram (Moyenne)
-
-`telegram_bot.py:263` envoie avec `parse_mode="HTML"`, mais `core.py:343` insère `item.title` et `item.brand_title` sans `html.escape`. Ces champs sont choisis par le vendeur. Un titre contenant `<` ou `&` fait rejeter le message par Telegram, et la notification est perdue. Un titre construit exprès peut aussi injecter des liens.
-
-Correctif : `html.escape()` sur chaque valeur passée à `format()`.
-
-### S7 — SSRF et proxys contrôlables (Moyenne, liée à S1/S2)
-
-- `proxy_list_link` (`proxies.py:26`) est téléchargé côté serveur sans validation d'URL.
-- Un proxy injecté voit toutes les destinations du scraper.
-
-Correctif : passer par l'authentification et le CSRF ci-dessus, et restreindre le lien aux schémas `http`/`https`.
-
-### S8 — Serveur de développement Flask en production (Basse)
-
-`app.run()` utilise Werkzeug, que sa documentation déclare non adapté à la production. Correctif : `waitress` ou `gunicorn`.
-
-### S9 — Chaîne d'approvisionnement (Basse)
-
-| Point | Emplacement | Correctif |
-| --- | --- | --- |
-| Dépendances non épinglées (`flask`, `requests`…) | `requirements.txt` | Lock file (`pip-tools`/`uv`) avec hashes |
-| CDN sans SRI (`integrity=`) | `base.html:7,8,281` | Ajouter SRI ou servir les assets en local |
-| Image base non épinglée par digest | `Dockerfile:1` | `python:3.x-slim@sha256:...` |
-| `image: ...:latest` + `pull_policy: always` | `docker-compose.yml` | Tag de version fixe |
-| Actions GitHub épinglées par tag, pas par SHA | `.github/workflows/*` | Épingler par SHA |
-| `dockerhub.yml` sans bloc `permissions:` | `.github/workflows/dockerhub.yml` | `permissions: contents: read` |
-
-Bons points : le conteneur tourne en utilisateur non-root (`gosu`) avec `read_only: true`, la CI lance `pip-audit`, Dependabot est actif, et toutes les autres requêtes SQL sont paramétrées.
+- 401 sans identifiants, 400 sans token CSRF ;
+- en-têtes CSP, `X-Frame-Options` et `nosniff` présents ;
+- le token ntfy n'est jamais renvoyé au navigateur ;
+- URL de requête hors Vinted refusée ;
+- SQL entièrement paramétré ;
+- conteneur non-root avec système de fichiers en lecture seule ;
+- PostgreSQL non publié ;
+- `pip-audit` sans vulnérabilité connue.
 
 ---
 
-## 2. Fonctionnalité (bugs)
+## 2. Fonctionnalité
 
 | # | Sévérité | Emplacement | Problème | Effet |
 | --- | --- | --- | --- | --- |
-| F1 | Haute | `vinted_notifications.py:58-65` | `item_extractor` (et `dispatcher_function`) n'attrape que `KeyboardInterrupt`. Une exception (JSON invalide de `get_user_country`, `KeyError` dans `message_template.format`, item sans photo…) tue le processus. Le moniteur ne surveille que Telegram et RSS. | Plus aucune notification, sans erreur visible, jusqu'au redémarrage du conteneur. |
-| F2 | Haute | `rss_feed.py:82` | `self.max_items` est une `str`. `len(...) > "100"` lève `TypeError` à chaque item. | `rss_max_items` est ignoré : le flux grossit sans limite (fuite mémoire) et une erreur est loguée à chaque item. |
-| F3 | Haute | `core.py:106` | `query_name[0] is None` : `query_name` est `None` ou une `str`. Si la requête n'a ni nom ni `search_text` (filtres seuls), on obtient `TypeError: 'NoneType' object is not subscriptable`. | `/queries`, `/add_query` et `/remove_query` plantent sur Telegram. |
-| F4 | Moyenne | `core.py:343-361` | L'item est inséré en base même si l'envoi Telegram échoue ensuite. | Notification perdue définitivement (cas fréquent avec S6). |
-| F5 | Moyenne | `vinted_notifications.py:68-77` | Le dispatcher pousse dans `rss_queue` et `telegram_queue` même si le plugin est arrêté. | Files non bornées : fuite mémoire. Au démarrage du plugin, tout l'historique arrive d'un coup. |
-| F6 | Moyenne | `pyVintedVN/items/item.py:84` + `core.py:301` | `is_new_item(minutes=20)` est codé en dur. | Si `query_refresh_delay` dépasse 1200 s, des items sont ratés. |
-| F7 | Moyenne | `pyVintedVN/items/item.py:43,51` | `data["photo"]["url"]` sans garde. | Un item sans photo fait échouer toute la requête. |
-| F8 | Moyenne | `core.py:298-303` | Une exception sur une requête interrompt la boucle. | Les requêtes suivantes ne sont pas scrapées pendant ce cycle. |
-| F9 | Moyenne | `core.py:404`, `pyVintedVN/requester.py:124` | `requests.get` sans `timeout`. | Le scraper peut se bloquer indéfiniment. |
-| F10 | Moyenne | `web_ui.py:28` | `check_version()` fait un appel HTTP à GitHub à **chaque rendu de page**, sans timeout ni cache. | Interface lente, ou bloquée hors ligne. Risque de rate-limit GitHub. |
-| F11 | Moyenne | `proxies.py:261` | Un proxy sans schéma devient `{"https": "https://ip:port"}`. Les proxys HTTP standard attendent `http://` pour le CONNECT. | Les proxys sans schéma cassent le HTTPS. |
-| F12 | Moyenne | `web_ui.py:305-342` | Aucune validation des entiers ni du JSON (`query_refresh_delay`, `items_per_query`, `user_agents`, `default_headers`). | Une saisie invalide plante le scraper au démarrage. |
-| F13 | Moyenne | `db.py` (partout) | SQLite est ouvert par 5+ processus sans `timeout` ni WAL. Les erreurs sont avalées par `print_exc()`, qui renvoie `None`. | `database is locked` provoque `int(None)` et le crash d'un processus. |
-| F14 | Basse | `vinted_notifications.py:205-210` | `f.startswith(current_version)` : `"1.0.5"` correspond aussi à `1.0.5.1_…`, `1.0.5.2_…`. L'ordre de `os.listdir` est arbitraire. | Des migrations peuvent être sautées. Sans effet aujourd'hui (simples bumps), mais c'est un piège pour toute vraie migration. |
-| F15 | Basse | `telegram_bot.py:36,255` | Deux instances `Bot`, avec `async with self.bot` à chaque message (init et shutdown du client HTTP à chaque envoi). | Lenteur, et flood control atteint plus vite. Utiliser `self.app.bot`. |
-| F16 | Basse | `vinted_notifications.py:93` | `asyncio.run(LeRobot(queue))` : `LeRobot(...)` n'est pas une coroutine. Ça ne fonctionne que parce que `run_polling()` bloque dans `__init__`. | `ValueError` à l'arrêt. Fragile. |
-| F17 | Basse | `rss_feed.py:61-68` | Le titre RSS est extrait en cherchant `"🆕 Title : "`. | Avec un modèle de message personnalisé, tous les items s'appellent « New Vinted Item ». |
-| F18 | Basse | `web_ui.py:473-489` | `/api/logs` lit tout le fichier (jusqu'à 10 Mo) à chaque rafraîchissement automatique. `int()` sur les paramètres sans garde (erreur 500). | CPU et I/O inutiles. |
-| F19 | Basse | `web_ui.py:235` | `limit` n'est pas borné. Une valeur négative revient à « pas de limite » en SQLite. | Page items très lourde. |
-| F20 | Basse | `core.py:330-332` | `db.get_allowlist()` est appelé 2 fois par item, et `get_user_country` fait 1 requête HTTP par item. | Rate-limit Vinted (429) rapide avec l'allowlist activée. |
+| F1 | ~~Critique~~ Corrigé | voir D1 | Endpoint Vinted en 404. | Corrigé : API `svc-catalogue`, détection par id. |
+| F2 | ~~Haute~~ Corrigé | voir D2 | Verrou de `multiprocessing.Queue` perdu quand un consommateur est tué. | Notifications coupées en silence après Stop/Start ou après le redémarrage d'un processus. |
+| F3 | Moyenne | `core.py` (`clear_item_queue`) | L'item est enregistré **avant** l'envoi. Si ntfy est indisponible plus de ~1 min (6 tentatives), la notification est perdue définitivement, avec seulement une ligne de log. | Perte silencieuse pendant une panne réseau. Correctif : table `outbox` (en attente / envoyé) relue par le processus ntfy. |
+| F4 | ~~Moyenne~~ Sans objet (RSS supprimé) | `rss_feed_plugin/rss_feed.py:34` | Flux RSS uniquement en mémoire. | Flux vide après chaque redémarrage ou Stop/Start. Correctif : construire le flux depuis la table `items`. |
+| F5 | Moyenne | `migrations/001_initial.sql` | Aucune purge de la table `items`. | Croissance illimitée de la base. Correctif : paramètre de rétention (en jours) et `DELETE` périodique. |
+| F6 | Moyenne | `vinted_notifications.py:131-132` | Notifications dropées quand une file atteint 1000 (ntfy lent ou bloqué par D2). | Perte loguée, mais seulement en WARNING. |
+| F7 | Basse | `web_ui_plugin/web_ui.py:503` | Le cache des logs est invalidé à chaque écriture. Avec l'auto-refresh et une app qui logue toutes les secondes, jusqu'à 10 Mo sont reparsés à chaque requête. | CPU inutile. Correctif : lire seulement la fin du fichier (`seek`). |
+| F8 | Basse | `core.py:150-189` | Le cache des pays vendeurs est par processus et perdu au redémarrage. Un 429 sur les deux endpoints renvoie `XX`, qui est **autorisé**. | Sous rate-limit, l'allowlist laisse passer des vendeurs hors liste. |
+| F9 | Basse | `web_ui_plugin/templates/base.html` | Le token CSRF est injecté par JavaScript. | Sans JS, tous les formulaires renvoient 400. Correctif : champ caché rendu côté serveur. |
+| F10 | Basse | `vinted_notifications.py:174` | Le superviseur interroge la base toutes les 5 s, et le dispatcher relit les statuts toutes les 5 s. | Jusqu'à ~10 s entre « Start » et les premières notifications ; les items arrivés entre-temps ne sont pas envoyés. |
+| F11 | Basse | `core.clear_item_queue` | Sans horodatage dans l'API, une annonce est « nouvelle » quand son id n'a jamais été vu pour la requête. Une annonce ancienne qui remonte dans le tri (remontée payante, baisse de prix) est notifiée une fois. Les ids non revus depuis 30 jours sont oubliés. | Quelques notifications d'annonces anciennes. |
+| F12 | Basse | `pyVintedVN/requester.py` | L'API `svc-catalogue` est privée et non documentée. Hôte `.com` (`api.www.vinted.com` ou `api.vinted.com`) et noms de `price_from`/`price_to`/`currency` non vérifiés en réel (seul vinted.fr l'a été). | Filtres de prix ou domaine .com possiblement ignorés. |
 
-Il n'y a aucun test automatisé. La CI se limite à `ruff`, `black` et `pip-audit`.
+Couverture de tests manquante : boucle du scraper, superviseur (redémarrages, Stop/Start, qui aurait détecté D2), logique de retry du `Requester`, script d'import, rendu de toutes les pages avec données réelles.
+
+Exploitation : pas de sauvegarde PostgreSQL prévue. Il faudrait au moins documenter `pg_dump` ou ajouter un service de backup au compose.
 
 ---
 
@@ -179,22 +111,25 @@ Il n'y a aucun test automatisé. La CI se limite à `ruff`, `black` et `pip-audi
 
 | Élément | État actuel | Constat | Action |
 | --- | --- | --- | --- |
-| Python (Docker) | `python:3.11-slim` | Correctifs de sécurité seulement. **Fin de vie en octobre 2027**, soit ~10 mois. | Passer en 3.13. |
-| Matrice CI | 3.11, 3.12 | Ne teste ni 3.13 ni 3.14. Python 3.14 change la méthode `multiprocessing` par défaut sur Linux (`forkserver`), ce qui modifie le comportement des processus. | Ajouter 3.13 et 3.14, et forcer explicitement `multiprocessing.set_start_method`. |
-| Bootstrap CSS/JS | `5.3.0-alpha1` (2022) | Version **alpha** en production. | Dernière 5.3.x stable, avec SRI. |
-| bootstrap-icons | `1.10.3` | Ancienne. | Dernière 1.x. |
-| `docker-compose.yml` | `version: '3.8'` | Attribut obsolète : Compose v2 affiche un avertissement. | Supprimer la ligne. |
-| User-Agents par défaut | Chrome 122/123, Firefox 111 (2024) | Plus de 2 ans de retard, donc plus facilement repérés comme bots par Vinted. `rv:112.0` est incohérent avec `Firefox/111.0`. | Mettre à jour, ou les générer dynamiquement. |
-| `python-telegram-bot>=21.6` | Non borné | Une future version majeure peut casser le code sans prévenir. | Épingler `<23` (ou la version majeure testée). |
-| `apscheduler>=3.10` | Non borné | APScheduler 4 change totalement l'API. Une montée de version non contrôlée cassera le scheduler. | Épingler `<4`. |
-| API Vinted | `/api/v2/catalog/items` + cookie via `HEAD` | API non officielle, dépendante de l'anti-bot de Vinted. C'est le risque n°1 de casse fonctionnelle. Le code ne gère ni Cloudflare ni Datadome. | Surveiller les 401/403, et isoler `pyVintedVN` pour pouvoir le remplacer. |
-| `initial_db.sql` | Version `1.0.3` | Une nouvelle installation rejoue 5 migrations. | Régénérer le schéma initial à la version courante. |
+| API Vinted (`pyVintedVN`) | `api.vinted.<tld>/svc-catalogue/items` | Migrée (D1). API privée qui change sans préavis. Le client utilise `requests`, dont l'empreinte TLS est facilement reconnue comme un bot. | Surveiller les erreurs « Vinted API … answered HTTP ». Envisager `curl_cffi` (imitation TLS/HTTP2 de Chrome). |
+| GitHub Actions | checkout v4, setup-python v5, docker/* v3/v5/v6 | Épinglées par SHA, mais sur d'anciennes versions majeures : checkout v7, setup-python v7, build-push v7, metadata v6, login/buildx/qemu v4 existent. Les anciennes majeures tournent sur des runtimes Node plus anciens, voués à être retirés des runners. | Accepter les PR Dependabot de montée de version majeure après vérification. |
+| Image Postgres de la CI | `postgres:18-alpine` (`.github/workflows/linter.yml:25`) | Pas épinglée par digest, contrairement au compose. | Épingler par digest. |
+| PySocks | 1.7.1 (2019) | N'est plus maintenu. | Passer à `httpx[socks]` ou `curl_cffi`, qui gèrent SOCKS nativement. |
+| Bootstrap (vendored) | 5.3.9 / icons 1.13.2 | À jour, mais **Dependabot ne voit pas** les fichiers copiés dans `static/vendor/`. | Noter la version dans un fichier `VERSIONS`, avec un rappel ou un script de mise à jour. |
+| User-Agents | Chrome 142, Firefox 145, Safari 26 (`migrations/001_initial.sql:67`) | Codés en dur : ils vieilliront comme ceux de la v1. Modifiables dans l'UI. | Les mettre à jour à chaque release, ou les dériver de la version de `curl_cffi`. |
+| `github_url` | `https://github.com/Suly-ms/Vinted-Notifications` (`migrations/001_initial.sql:54`) | Pointe vers le fork GitHub. Après le passage à Gitea, la vérification de version ne trouvera plus de release. | Le rendre configurable vers Gitea (`/api/v1/repos/{owner}/{repo}/releases/latest`), ou le désactiver. |
+| Python | 3.13 (image), CI 3.12–3.14 | À jour (fin de vie de 3.13 : octobre 2029). | — |
+| PostgreSQL | 18 | À jour. | — |
+| Flask, waitress, psycopg, requests | Versions de décembre 2026 | À jour, épinglées, suivies par Dependabot. | — |
 
 ---
 
 ## 4. Priorités recommandées
 
-1. **Immédiat** : binder l'UI sur `127.0.0.1` dans compose (S1), filtrer le chat ID du bot (S3), échapper les logs et les banwords (S4).
-2. **Court terme** : authentification et CSRF (S1, S2), requête paramétrée (S5), `html.escape` dans les messages (S6), try/except dans les boucles des processus (F1), cast `int` de `rss_max_items` (F2), correction de F3.
-3. **Moyen terme** : timeouts HTTP, cache de `check_version`, WAL SQLite, lock file des dépendances, Python 3.13, Bootstrap stable.
-4. **Fond** : ajouter des tests (`pytest`) au moins pour `core.process_query`, `contains_banwords`, `Items.parse_url` et les migrations.
+1. ~~**Bloquant**~~ : D1 et D2 sont corrigés (voir section 0).
+2. **Court terme** :
+   - F3 : table `outbox` pour ne plus perdre de notifications.
+   - Tester le script d'import (D4).
+   - Pousser sur Gitea (D5).
+3. **Moyen terme** : TLS et limitation des tentatives de connexion (S1, S2), rétention des items (F5), sauvegardes, `curl_cffi`, montée de version majeure des GitHub Actions.
+4. **Fond** : simplifier en un seul processus asyncio. Cela supprime toute la classe de bugs D2/F6/F10 et réduit la RAM d'environ 4 fois.

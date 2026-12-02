@@ -110,3 +110,31 @@ def test_validate_topic(topic, valid):
 )
 def test_validate_server_url(url, valid):
     assert (ntfy.validate_server_url(url) is None) is valid
+
+
+def test_send_interrupted_by_stop_event():
+    import threading
+
+    stop = threading.Event()
+    stop.set()
+    session = FakeSession([FakeResponse(503)])
+    with pytest.raises(ntfy.NtfyInterrupted):
+        ntfy.send(session, "https://ntfy.example", "", {"topic": "t"}, stop)
+
+
+def test_ntfy_process_requeues_interrupted_message(monkeypatch):
+    import queue
+    import threading
+
+    stop = threading.Event()
+    q = queue.Queue()
+    q.put({"title": "x"})
+
+    def fake_send(notification, config, session, stop_event):
+        stop.set()
+        raise ntfy.NtfyInterrupted()
+
+    monkeypatch.setattr(ntfy, "load_config", dict)
+    monkeypatch.setattr(ntfy, "send_notification", fake_send)
+    ntfy.ntfy_process(q, stop)
+    assert q.get_nowait() == {"title": "x"}

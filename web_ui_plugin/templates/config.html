@@ -73,7 +73,7 @@
                         </div>
                     </div>
                     <div class="row mb-4">
-                        <div class="col-md-6">
+                        <div class="col-md-12">
                             <div class="card h-100">
                                 <div class="card-header d-flex align-items-center">
                                     <i class="bi bi-bell me-2 text-info"></i>
@@ -125,44 +125,6 @@
                                     <button type="button" class="btn btn-outline-secondary btn-sm" id="ntfy-test-btn">
                                         <i class="bi bi-send me-1"></i> Send test notification (saved settings)
                                     </button>
-                                </div>
-                            </div>
-                        </div>
-                        <div class="col-md-6">
-                            <div class="card h-100">
-                                <div class="card-header d-flex align-items-center">
-                                    <i class="bi bi-rss me-2 text-info"></i>
-                                    <h5 class="card-title mb-0">RSS Feed</h5>
-                                </div>
-                                <div class="card-body">
-                                    <div class="mb-3">
-                                        <div class="form-check form-switch">
-                                            {% if params.rss_enabled == 'True' %}
-                                            <input class="form-check-input" type="checkbox" id="rss_enabled"
-                                                   name="rss_enabled" checked>
-                                            {% else %}
-                                            <input class="form-check-input" type="checkbox" id="rss_enabled"
-                                                   name="rss_enabled">
-                                            {% endif %}
-                                            <label class="form-check-label" for="rss_enabled">
-                                                Auto Start
-                                            </label>
-                                        </div>
-                                    </div>
-                                    <div class="mb-3">
-                                        <label for="rss_port" class="form-label">Port</label>
-                                        <input type="number" class="form-control" id="rss_port" name="rss_port"
-                                               value="{{ params.rss_port }}">
-                                        <small class="form-text text-muted">The port on which the RSS feed will be
-                                            served</small>
-                                    </div>
-                                    <div class="mb-3">
-                                        <label for="rss_max_items" class="form-label">Maximum Items</label>
-                                        <input type="number" class="form-control" id="rss_max_items"
-                                               name="rss_max_items" value="{{ params.rss_max_items }}">
-                                        <small class="form-text text-muted">Maximum number of items to keep in the RSS
-                                            feed</small>
-                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -232,7 +194,8 @@
                                                           name="message_template"
                                                           rows="6">{{ params.message_template }}</textarea>
                                                 <small class="form-text text-muted">Body of each notification (the item title is the notification title).
-                                                    Available variables: {title}, {price}, {brand}, {size}, {url}, {image}</small>
+                                                    Available variables: {title}, {price}, {fee} (buyer protection), {total} (price + fee, shipping
+                                                    excluded), {brand}, {size}, {url}, {image}</small>
                                             </div>
                                         </div>
                                         <div class="col-md-12">
@@ -298,22 +261,6 @@
                             </div>
                         </div>
                     </div>
-                    <div class="col-md-6">
-                        <div class="d-flex justify-content-between align-items-center mb-3">
-                            <div>
-                                <h6 class="mb-0">RSS Feed</h6>
-                                <small class="text-muted process-status" data-process="rss">Checking status...</small>
-                            </div>
-                            <div>
-                                <button class="btn btn-success process-control" data-process="rss" data-action="start">
-                                    <i class="bi bi-play-fill"></i> Start
-                                </button>
-                                <button class="btn btn-danger process-control" data-process="rss" data-action="stop">
-                                    <i class="bi bi-stop-fill"></i> Stop
-                                </button>
-                            </div>
-                        </div>
-                    </div>
                 </div>
             </div>
         </div>
@@ -369,18 +316,12 @@
                     // Update status text
                     document.querySelector('.process-status[data-process="ntfy"]').textContent =
                         data.ntfy ? 'Running' : 'Stopped';
-                    document.querySelector('.process-status[data-process="rss"]').textContent =
-                        data.rss ? 'Running' : 'Stopped';
 
                     // Update button visibility
                     document.querySelector('.process-control[data-process="ntfy"][data-action="start"]').style.display =
                         data.ntfy ? 'none' : 'inline-block';
                     document.querySelector('.process-control[data-process="ntfy"][data-action="stop"]').style.display =
                         data.ntfy ? 'inline-block' : 'none';
-                    document.querySelector('.process-control[data-process="rss"][data-action="start"]').style.display =
-                        data.rss ? 'none' : 'inline-block';
-                    document.querySelector('.process-control[data-process="rss"][data-action="stop"]').style.display =
-                        data.rss ? 'inline-block' : 'none';
 
                     // Re-enable buttons
                     document.querySelectorAll('.process-control').forEach(btn => {

@@ -9,6 +9,8 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -24,12 +26,14 @@ from flask import (
     session,
     url_for,
 )
-from waitress import serve
 
 import core
 import db
+import search_builder
 from logger import get_logger
 from ntfy_plugin import ntfy
+from pyVintedVN import requester
+from wsgi_server import serve_until
 
 logger = get_logger(__name__)
 
@@ -46,7 +50,7 @@ app.config.update(
     MAX_CONTENT_LENGTH=1024 * 1024,
 )
 
-PROCESS_NAMES = ("ntfy", "rss")
+PROCESS_NAMES = ("ntfy",)
 SECRET_PLACEHOLDER = "********"
 LOG_FILE_PATH = os.path.join("logs", "vinted.log")
 LOG_PATTERN = re.compile(
@@ -169,22 +173,50 @@ def _format_items(rows):
             "query": core.query_display_name(row[5], row[7]),
             "url": _item_url(row[5], row[0]),
             "photo_url": row[6],
+            "total": row[8] if len(row) > 8 else None,
+            "notified": row[9] if len(row) > 9 else True,
         }
         for row in rows
     ]
 
 
-def _format_queries(rows):
-    return [
-        {
+def _format_queries(rows, with_builder=False):
+    labels = db.get_brand_labels() if with_builder else {}
+    countries = db.get_seller_countries() if with_builder else {}
+    words = db.get_required_words() if with_builder else {}
+    excluded = db.get_excluded_words() if with_builder else {}
+    formatted = []
+    for i, (query_id, query_url, last_item, query_name) in enumerate(rows):
+        entry = {
             "id": i + 1,
             "query_id": query_id,
             "query": query_url,
             "display": core.query_display_name(query_url, query_name),
+            "name": query_name or "",
             "last_found_item": _fmt_ts(last_item) if last_item else "Never",
         }
-        for i, (query_id, query_url, last_item, query_name) in enumerate(rows)
-    ]
+        if with_builder:
+            query_labels = labels.get(query_id, {})
+            query_countries = countries.get(query_id, [])
+            query_words = words.get(query_id, [])
+            query_excluded = excluded.get(query_id, [])
+            entry["summary"] = search_builder.describe(
+                query_url, query_labels, query_countries, query_words, query_excluded
+            )
+            entry["form"] = search_builder.form_values(
+                search_builder.parse_url(
+                    query_url,
+                    query_labels,
+                    query_countries,
+                    query_words,
+                    query_excluded,
+                )
+            )
+            entry["extra_filters"] = sorted(
+                {k.removesuffix("[]") for k, _ in entry["form"]["extra_params"]}
+            )
+        formatted.append(entry)
+    return formatted
 
 
 def _int_arg(name, default, minimum, maximum):
@@ -193,11 +225,6 @@ def _int_arg(name, default, minimum, maximum):
     except (TypeError, ValueError):
         value = default
     return min(maximum, max(minimum, value))
-
-
-def _rss_url(params):
-    host = request.host.rsplit(":", 1)[0] if request.host else "localhost"
-    return f"http://{host}:{params.get('rss_port', '8080')}/"
 
 
 # ---------------------------------------------------------------------------
@@ -221,24 +248,65 @@ def index():
         queries=_format_queries(db.get_queries()),
         items=_format_items(db.get_items(limit=10)),
         ntfy_running=params.get("ntfy_process_running") == "True",
-        rss_running=params.get("rss_process_running") == "True",
-        rss_url=_rss_url(params),
         stats=stats,
     )
 
 
+def _builder_context():
+    return {
+        "domains": search_builder.DOMAINS,
+        "conditions": search_builder.CONDITIONS,
+        "seller_countries": search_builder.SELLER_COUNTRIES,
+        "default_domain": search_builder.DEFAULT_DOMAIN,
+        "domain_currency": search_builder.DOMAIN_CURRENCY,
+        "new_form": search_builder.empty_form_values(),
+    }
+
+
 @app.route("/queries")
 def queries():
-    return render_template("queries.html", queries=_format_queries(db.get_queries()))
+    return render_template(
+        "queries.html",
+        queries=_format_queries(db.get_queries(), with_builder=True),
+        **_builder_context(),
+    )
+
+
+def _request_scrape():
+    """Ask the scraper process to run now (shared Event set up by the supervisor)."""
+    event = app.config.get("SCRAPE_NOW")
+    if event is not None:
+        event.set()
+        return True
+    return False
+
+
+def _flash_errors(errors):
+    for error in errors:
+        flash(error, "error")
 
 
 @app.route("/add_query", methods=["POST"])
 def add_query():
-    query = request.form.get("query", "")
-    if not query.strip():
-        flash("No query provided", "error")
+    fields, errors = search_builder.parse_form(request.form)
+    if errors:
+        _flash_errors(errors)
         return redirect(url_for("queries"))
-    message, is_new_query = core.process_query(query, request.form.get("query_name"))
+    try:
+        url = search_builder.build_url(fields)
+    except ValueError as e:
+        flash(str(e), "error")
+        return redirect(url_for("queries"))
+    message, is_new_query = core.process_query(
+        url,
+        request.form.get("query_name"),
+        fields["brands"],
+        fields["seller_countries"],
+        fields["required_words"],
+        fields["excluded_words"],
+    )
+    if is_new_query and _request_scrape():
+        message += " Searching now: results appear in Items within a few seconds."
     flash(message, "success" if is_new_query else "warning")
     return redirect(url_for("queries"))
 
@@ -259,20 +327,105 @@ def remove_all_queries():
 
 @app.route("/update_query/<int:query_id>", methods=["POST"])
 def update_query(query_id):
-    query = request.form.get("query", "")
-    if not query.strip():
-        flash("No query provided", "error")
+    existing = db.get_query(query_id)
+    if existing is None:
+        flash("Query not found.", "error")
+        return redirect(url_for("queries"))
+    fields, errors = search_builder.parse_form(request.form)
+    if errors:
+        _flash_errors(errors)
+        return redirect(url_for("queries"))
+    # Keep filters the builder cannot edit (e.g. from queries created with a pasted link).
+    extra = search_builder.parse_url(existing[1])["extra_params"]
+    try:
+        url = search_builder.build_url(fields, extra)
+    except ValueError as e:
+        flash(str(e), "error")
         return redirect(url_for("queries"))
     message, success = core.process_update_query(
-        query_id, query, request.form.get("query_name")
+        query_id,
+        url,
+        request.form.get("query_name"),
+        fields["brands"],
+        fields["seller_countries"],
+        fields["required_words"],
+        fields["excluded_words"],
     )
+    if success and _request_scrape():
+        message += " Searching now: results appear in Items within a few seconds."
     flash(message, "success" if success else "error")
     return redirect(url_for("queries"))
+
+
+# Brand suggestions: {(domain, keyword): (timestamp, results)}
+_BRAND_CACHE = {}
+_BRAND_CACHE_TTL = 3600
+_BRAND_CACHE_MAX = 500
+_brand_lock = threading.Lock()
+
+
+def search_brands(domain, keyword, limit=10):
+    """Brands matching ``keyword`` on a Vinted site, most popular first. Cached for an hour."""
+    key = (domain, keyword.lower())
+    now = time.monotonic()
+    with _brand_lock:
+        cached = _BRAND_CACHE.get(key)
+        if cached and now - cached[0] < _BRAND_CACHE_TTL:
+            return cached[1]
+        site = f"www.vinted.{domain}"
+        requester.set_locale(site)
+        response = requester.get(
+            f"https://{site}/api/v2/brands",
+            params={"keyword": keyword, "per_page": limit},
+        )
+        response.raise_for_status()
+        results = [
+            {
+                "id": int(b["id"]),
+                "title": str(b.get("title") or ""),
+                "item_count": int(b.get("item_count") or 0),
+            }
+            for b in response.json().get("brands", [])
+            if b.get("id") and b.get("title")
+        ][:limit]
+        if len(_BRAND_CACHE) >= _BRAND_CACHE_MAX:
+            _BRAND_CACHE.clear()
+        _BRAND_CACHE[key] = (now, results)
+        return results
+
+
+@app.route("/api/brands")
+def api_brands():
+    keyword = " ".join(request.args.get("q", "").split())[:50]
+    domain = request.args.get("domain", search_builder.DEFAULT_DOMAIN)
+    if domain not in search_builder.DOMAIN_CURRENCY:
+        domain = search_builder.DEFAULT_DOMAIN
+    if len(keyword) < 2:
+        return jsonify({"brands": []})
+    try:
+        return jsonify({"brands": search_brands(domain, keyword)})
+    except Exception as e:
+        logger.warning(f"Brand lookup failed: {e!r}")
+        return (
+            jsonify({"brands": [], "error": "Brand search is unavailable right now."}),
+            502,
+        )
+
+
+ITEM_SORT_LABELS = {
+    "newest": "Newest first",
+    "oldest": "Oldest first",
+    "price_asc": "Price: low to high",
+    "price_desc": "Price: high to low",
+}
 
 
 @app.route("/items")
 def items():
     limit = _int_arg("limit", 50, 1, 500)
+    sort = request.args.get("sort", "newest")
+    if sort not in ITEM_SORT_LABELS:
+        sort = "newest"
     selected = request.args.get("query", "")
     query_id = int(selected) if selected.isdigit() else None
 
@@ -282,11 +435,13 @@ def items():
     )
     return render_template(
         "items.html",
-        items=_format_items(db.get_items(limit=limit, query_id=query_id)),
+        items=_format_items(db.get_items(limit=limit, query_id=query_id, sort=sort)),
         queries=formatted_queries,
         selected_query=selected,
         selected_query_display=selected_query_display,
         limit=limit,
+        sort=sort,
+        sort_options=ITEM_SORT_LABELS,
     )
 
 
@@ -321,7 +476,6 @@ def validate_config_form(form):
     errors = []
     values = {
         "ntfy_enabled": str("ntfy_enabled" in form),
-        "rss_enabled": str("rss_enabled" in form),
         "check_proxies": str("check_proxies" in form),
         "banwords": form.get("banwords", ""),
         "proxy_list": form.get("proxy_list", "").strip(),
@@ -330,8 +484,6 @@ def validate_config_form(form):
     for key, minimum, maximum, label in (
         ("items_per_query", 1, 96, "Items per query"),
         ("query_refresh_delay", 10, 86400, "Query refresh delay"),
-        ("rss_port", 1024, 65535, "RSS port"),
-        ("rss_max_items", 1, 10000, "RSS maximum items"),
         ("ntfy_priority", 1, 5, "ntfy priority"),
     ):
         values[key] = _validate_int(form, key, minimum, maximum, label, errors)
@@ -422,7 +574,7 @@ def control_process(process_name, action):
 
     key = f"{process_name}_process_running"
     running = db.get_parameter(key) == "True"
-    label = "ntfy notifications" if process_name == "ntfy" else "RSS feed"
+    label = "ntfy notifications"
 
     if action == "start":
         if running:
@@ -555,11 +707,13 @@ def api_logs():
 # ---------------------------------------------------------------------------
 
 
-def web_ui_process(host="127.0.0.1", port=8000):
+def web_ui_process(host="127.0.0.1", port=8000, stop_event=None, scrape_now=None):
     logger.info("Web UI process started")
+    app.config["SCRAPE_NOW"] = scrape_now
     try:
-        serve(app, host=host, port=port, threads=4, ident=None)
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("Web UI process stopped")
+        serve_until(app, host, port, stop_event, threads=4)
+    except KeyboardInterrupt:
+        pass
     except Exception:
         logger.exception("Error in web UI process")
+    logger.info("Web UI process stopped")

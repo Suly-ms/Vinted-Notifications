@@ -31,11 +31,13 @@ services:
       FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:-}
     ports:
       # Loopback only. Use a reverse proxy, SSH tunnel or VPN for remote access.
-      - "127.0.0.1:8000:8000"
-      - "127.0.0.1:8080:8080"
+      # Host port configurable in .env (WEB_UI_HOST_PORT) if 8000 is taken.
+      - "127.0.0.1:${WEB_UI_HOST_PORT:-8000}:8000"
     volumes:
       - VN_logs:/app/logs
     restart: unless-stopped
+    # Workers stop cooperatively (up to 30 s); the default 10 s would SIGKILL them.
+    stop_grace_period: 40s
     read_only: true
     tmpfs:
       - /tmp

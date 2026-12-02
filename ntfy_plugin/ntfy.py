@@ -25,6 +25,18 @@ class NtfyError(Exception):
     """Permanent failure: retrying will not help (bad topic, bad token, invalid payload)."""
 
 
+class NtfyInterrupted(Exception):
+    """The process is stopping while a message is waiting for a retry."""
+
+
+def _wait(delay, stop_event):
+    """Sleep ``delay`` seconds; return True if ``stop_event`` was set meanwhile."""
+    if stop_event is None:
+        time.sleep(delay)
+        return False
+    return stop_event.wait(delay)
+
+
 def validate_server_url(url):
     """Return an error message, or None if ``url`` is a usable ntfy server base URL."""
     parsed = urlparse(url or "")
@@ -65,8 +77,11 @@ def build_payload(notification, topic, priority=3):
     return payload
 
 
-def send(session, server_url, token, payload):
-    """Publish one message, retrying transient failures. Raises NtfyError on permanent failure."""
+def send(session, server_url, token, payload, stop_event=None):
+    """Publish one message, retrying transient failures.
+
+    Raises NtfyError on permanent failure, NtfyInterrupted if ``stop_event`` is set while waiting to retry.
+    """
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     delay = 2
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -95,7 +110,8 @@ def send(session, server_url, token, payload):
         logger.warning(
             f"ntfy send failed ({reason}), retry {attempt}/{MAX_ATTEMPTS - 1} in {delay}s"
         )
-        time.sleep(delay)
+        if _wait(delay, stop_event):
+            raise NtfyInterrupted()
         delay = min(delay * 2, MAX_BACKOFF_SECONDS)
     raise NtfyError(f"ntfy unreachable after {MAX_ATTEMPTS} attempts")
 
@@ -114,7 +130,7 @@ def load_config():
     }
 
 
-def send_notification(notification, config=None, session=None):
+def send_notification(notification, config=None, session=None, stop_event=None):
     """Send one notification with the current configuration. Raises NtfyError on failure."""
     config = config or load_config()
     error = validate_server_url(config["server_url"]) or validate_topic(config["topic"])
@@ -125,16 +141,20 @@ def send_notification(notification, config=None, session=None):
         config["server_url"],
         config["token"],
         build_payload(notification, config["topic"], config["priority"]),
+        stop_event,
     )
 
 
-def ntfy_process(queue):
-    """Process entry point: forward notifications from ``queue`` to ntfy until terminated."""
+def ntfy_process(queue, stop_event=None):
+    """Process entry point: forward notifications from ``queue`` to ntfy until ``stop_event`` is set.
+
+    Never returns while blocked on the queue. A message interrupted during a retry wait is put back in the queue.
+    """
     logger.info("ntfy process started")
     session = requests.Session()
     config, config_loaded_at = None, 0.0
     try:
-        while True:
+        while stop_event is None or not stop_event.is_set():
             try:
                 notification = queue.get(timeout=1)
             except queue_module.Empty:
@@ -145,10 +165,17 @@ def ntfy_process(queue):
                     or time.monotonic() - config_loaded_at > CONFIG_TTL_SECONDS
                 ):
                     config, config_loaded_at = load_config(), time.monotonic()
-                send_notification(notification, config, session)
+                send_notification(notification, config, session, stop_event)
+            except NtfyInterrupted:
+                try:
+                    queue.put_nowait(notification)
+                except queue_module.Full:
+                    logger.error("Stopping: pending notification dropped (queue full)")
+                break
             except NtfyError as e:
                 logger.error(f"Notification dropped: {e}")
             except Exception:
                 logger.exception("Unexpected error sending notification")
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("ntfy process stopped")
+    except KeyboardInterrupt:
+        pass
+    logger.info("ntfy process stopped")

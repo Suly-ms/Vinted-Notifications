@@ -87,8 +87,30 @@ def test_build_notification(fake_item):
         "url": "https://www.vinted.fr/items/1",
         "photo_url": "https://images.vinted.net/1.jpg",
         "price": "25.0 EUR",
+        "total": None,
         "brand": "Nike",
     }
+
+
+def test_fees_in_message_and_total(fake_item):
+    item = fake_item(price="7.00", service_fee="1.05", total_price="8.05")
+    assert core.format_message("{price} + {fee} = {total}", item) == (
+        "7.00 EUR + 1.05 EUR = 8.05 EUR"
+    )
+    assert core.build_notification(item, "")["total"] == "8.05 EUR"
+    # total derived from the fee when the API omits it
+    assert str(core.total_price(fake_item(price="7.00", service_fee="1.05"))) == "8.05"
+    # no fee information: total falls back to the price in messages
+    assert core.format_message("{total} {fee}", fake_item()) == "25.0 EUR -"
+
+
+def test_query_max_price():
+    assert (
+        str(core.query_max_price("https://www.vinted.fr/catalog?price_to=20.5"))
+        == "20.5"
+    )
+    assert core.query_max_price("https://www.vinted.fr/catalog?search_text=x") is None
+    assert core.query_max_price("https://www.vinted.fr/catalog?price_to=abc") is None
 
 
 def test_check_version_handles_network_errors(monkeypatch):
@@ -103,3 +125,19 @@ def test_check_version_handles_network_errors(monkeypatch):
     monkeypatch.setattr(core.requests, "get", boom)
     up_to_date, current, latest, _ = core.check_version()
     assert up_to_date and current == latest
+
+
+def test_contains_all_words():
+    assert core.contains_all_words("AMD Ryzen 5 3600 processeur", ["3600", "ryzen 5"])
+    assert not core.contains_all_words("AMD Ryzen 5 3600X cooling fan", ["3600", "cpu"])
+    assert core.contains_all_words('Écran Samsung 27"', ["ecran"])
+    assert core.contains_all_words("ecran samsung", ["Écran"])
+    assert core.contains_all_words("anything", [])
+
+
+def test_contains_any_word():
+    assert core.contains_any_word("AMD Ryzen 5 3600 cooling FAN", ["ventirad", "fan"])
+    assert core.contains_any_word("Ventirad d'origine", ["VENTIRAD"])
+    assert core.contains_any_word("Boîte vide", ["boite"])
+    assert not core.contains_any_word("AMD Ryzen 5 3600", ["fan"])
+    assert not core.contains_any_word("anything", [])

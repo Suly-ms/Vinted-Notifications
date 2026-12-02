@@ -21,9 +21,6 @@ import core
 import db
 
 IMPORTED_PARAMETERS = (
-    "rss_enabled",
-    "rss_port",
-    "rss_max_items",
     "items_per_query",
     "query_refresh_delay",
     "banwords",

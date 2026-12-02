@@ -17,7 +17,7 @@
             <div class="card-body">
                 <form action="/items" method="get">
                     <div class="row">
-                        <div class="col-md-5">
+                        <div class="col-md-4">
                             <div class="form-group mb-3">
                                 <label for="query" class="form-label fw-semibold">Search by Query</label>
                                 <select class="form-select" id="query" name="query">
@@ -30,7 +30,17 @@
                                 </select>
                             </div>
                         </div>
-                        <div class="col-md-5">
+                        <div class="col-md-3">
+                            <div class="form-group mb-3">
+                                <label for="sort" class="form-label fw-semibold">Sort by</label>
+                                <select class="form-select" id="sort" name="sort">
+                                    {% for value, label in sort_options.items() %}
+                                    <option value="{{ value }}" {% if sort == value %}selected{% endif %}>{{ label }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                        </div>
+                        <div class="col-md-3">
                             <div class="form-group mb-3">
                                 <label for="limit" class="form-label fw-semibold">Number of Items</label>
                                 <select class="form-select" id="limit" name="limit">
@@ -96,9 +106,10 @@
                             </div>
                             {% endif %}
                             <div class="card-body p-3">
-                                <h6 class="card-title mb-2">{{ item.title }}</h6>
+                                <h6 class="card-title mb-2">{{ item.title }} {% if not item.notified %}<span class="badge bg-light text-secondary border ms-1" title="Already online when the search started: stored, not notified">Already online</span>{% endif %}</h6>
                                 <p class="card-text mb-1">
                                     <span class="fw-bold text-dark" style="font-size: 1.1rem;">{{ item.price }} {{ item.currency }}</span>
+                                    {% if item.total %}<small class="text-muted d-block">{{ item.total }} {{ item.currency }} with fees, excl. shipping</small>{% endif %}
                                 </p>
                                 <p class="card-text small text-muted mb-0">
                                     <i class="bi bi-calendar me-1"></i> {{ item.timestamp }}
@@ -145,8 +156,8 @@
                                 </div>
                                 {% endif %}
                             </td>
-                            <td>{{ item.title }}</td>
-                            <td>{{ item.price }} {{ item.currency }}</td>
+                            <td>{{ item.title }} {% if not item.notified %}<span class="badge bg-light text-secondary border ms-1" title="Already online when the search started: stored, not notified">Already online</span>{% endif %}</td>
+                            <td>{{ item.price }} {{ item.currency }}{% if item.total %}<br><small class="text-muted">{{ item.total }} {{ item.currency }} with fees</small>{% endif %}</td>
                             <td>{{ item.query|truncate(30) }}</td>
                             <td>{{ item.timestamp }}</td>
                             <td>

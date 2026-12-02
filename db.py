@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import psycopg
+from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from logger import get_logger
@@ -157,13 +158,87 @@ def update_last_timestamp(query_id, timestamp):
     )
 
 
-def add_item_to_db(id, title, query_id, price, timestamp, photo_url, currency="EUR"):
-    """Insert an item and advance the query's last timestamp. Returns False if the item already existed."""
+def is_query_seeded(query_id):
+    row = _fetchone(
+        "SELECT seeded_at IS NOT NULL FROM queries WHERE id = %s", (query_id,)
+    )
+    return bool(row and row[0])
+
+
+def mark_query_seeded(query_id):
+    _execute(
+        "UPDATE queries SET seeded_at = COALESCE(seeded_at, now()) WHERE id = %s",
+        (query_id,),
+    )
+
+
+def filter_unseen(query_id, item_ids):
+    """Return the subset of ``item_ids`` never seen in this query's results."""
+    item_ids = list(item_ids)
+    if not item_ids:
+        return set()
+    seen = {
+        row[0]
+        for row in _fetchall(
+            "SELECT item FROM seen_items WHERE query_id = %s AND item = ANY(%s)",
+            (query_id, item_ids),
+        )
+    }
+    return set(item_ids) - seen
+
+
+def mark_seen(query_id, item_ids):
+    item_ids = list(item_ids)
+    if not item_ids:
+        return
+    _execute(
+        "INSERT INTO seen_items (query_id, item) SELECT %s, unnest(%s::bigint[]) "
+        "ON CONFLICT (query_id, item) DO UPDATE SET seen_at = now()",
+        (query_id, item_ids),
+    )
+
+
+def prune_seen_items(days=30):
+    """Forget listings not seen for ``days`` days. Returns the number of rows deleted."""
+    return _execute(
+        "DELETE FROM seen_items WHERE seen_at < now() - make_interval(days => %s)",
+        (days,),
+    )
+
+
+def add_item_to_db(
+    id,
+    title,
+    query_id,
+    price,
+    timestamp,
+    photo_url,
+    currency="EUR",
+    service_fee=None,
+    total_price=None,
+    notified=True,
+):
+    """Insert an item and advance the query's last timestamp. Returns False if the item already existed.
+
+    ``notified`` is False for listings that were already online when the search started.
+    """
     with _get_pool().connection() as conn:
         inserted = conn.execute(
-            "INSERT INTO items (item, title, price, currency, timestamp, photo_url, query_id) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (item) DO NOTHING",
-            (id, title, price, currency, timestamp, photo_url, query_id),
+            "INSERT INTO items (item, title, price, currency, timestamp, photo_url, query_id, "
+            "service_fee, total_price, notified) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (item) DO NOTHING",
+            (
+                id,
+                title,
+                price,
+                currency,
+                timestamp,
+                photo_url,
+                query_id,
+                service_fee,
+                total_price,
+                notified,
+            ),
         ).rowcount
         conn.execute(
             "UPDATE queries SET last_item = GREATEST(COALESCE(last_item, 0), %s) WHERE id = %s",
@@ -172,21 +247,32 @@ def add_item_to_db(id, title, query_id, price, timestamp, photo_url, currency="E
     return inserted == 1
 
 
-_ITEM_COLUMNS = "i.item, i.title, i.price, i.currency, i.timestamp, q.query, i.photo_url, q.query_name"
+_ITEM_COLUMNS = (
+    "i.item, i.title, i.price, i.currency, i.timestamp, q.query, i.photo_url, q.query_name, "
+    "i.total_price, i.notified"
+)
 
 
-def get_items(limit=50, query_id=None):
-    """Return items, newest first, as tuples (item, title, price, currency, timestamp, query, photo_url, query_name)."""
-    if query_id is not None:
-        return _fetchall(
-            f"SELECT {_ITEM_COLUMNS} FROM items i JOIN queries q ON i.query_id = q.id "
-            "WHERE i.query_id = %s ORDER BY i.timestamp DESC LIMIT %s",
-            (query_id, limit),
-        )
+# Allowed sort orders for get_items(). Keys come from the web UI; never interpolate user input into SQL.
+ITEM_SORTS = {
+    "newest": "i.timestamp DESC, i.id DESC",
+    "oldest": "i.timestamp ASC, i.id ASC",
+    "price_asc": "COALESCE(i.total_price, i.price) ASC NULLS LAST, i.timestamp DESC",
+    "price_desc": "COALESCE(i.total_price, i.price) DESC NULLS LAST, i.timestamp DESC",
+}
+
+
+def get_items(limit=50, query_id=None, sort="newest"):
+    """Return items as tuples (item, title, price, currency, timestamp, query, photo_url, query_name,
+    total_price, notified). ``sort`` is a key of ITEM_SORTS (prices sort on the total when known).
+    """
+    order_by = ITEM_SORTS.get(sort, ITEM_SORTS["newest"])
+    where = "WHERE i.query_id = %s " if query_id is not None else ""
+    params = (query_id, limit) if query_id is not None else (limit,)
     return _fetchall(
         f"SELECT {_ITEM_COLUMNS} FROM items i JOIN queries q ON i.query_id = q.id "
-        "ORDER BY i.timestamp DESC LIMIT %s",
-        (limit,),
+        f"{where}ORDER BY {order_by} LIMIT %s",
+        params,
     )
 
 
@@ -238,15 +324,75 @@ def is_query_in_db(processed_query):
     )
 
 
-def add_query_to_db(query, name=None):
-    """Insert a query. Returns False if it already existed."""
+def add_query_to_db(
+    query,
+    name=None,
+    brand_labels=None,
+    seller_countries=None,
+    required_words=None,
+    excluded_words=None,
+):
+    """Insert a query. ``brand_labels`` maps brand id -> title. Returns False if it already existed."""
+    labels = {str(k): v for k, v in (brand_labels or {}).items()}
     return (
         _execute(
-            "INSERT INTO queries (query, query_name) VALUES (%s, %s) ON CONFLICT (query) DO NOTHING",
-            (query, name),
+            "INSERT INTO queries (query, query_name, brand_labels, seller_countries, "
+            "required_words, excluded_words) "
+            "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (query) DO NOTHING",
+            (
+                query,
+                name,
+                Jsonb(labels),
+                list(seller_countries or []),
+                list(required_words or []),
+                list(excluded_words or []),
+            ),
         )
         == 1
     )
+
+
+def get_excluded_words(query_id=None):
+    """Per-search banwords of one query (list), or of every query ({query_id: list})."""
+    if query_id is not None:
+        row = _fetchone("SELECT excluded_words FROM queries WHERE id = %s", (query_id,))
+        return list(row[0]) if row else []
+    return {
+        row[0]: list(row[1])
+        for row in _fetchall("SELECT id, excluded_words FROM queries")
+    }
+
+
+def get_required_words(query_id=None):
+    """Required title words of one query (list), or of every query ({query_id: list})."""
+    if query_id is not None:
+        row = _fetchone("SELECT required_words FROM queries WHERE id = %s", (query_id,))
+        return list(row[0]) if row else []
+    return {
+        row[0]: list(row[1])
+        for row in _fetchall("SELECT id, required_words FROM queries")
+    }
+
+
+def get_seller_countries(query_id=None):
+    """Seller country filter of one query (list), or of every query ({query_id: list})."""
+    if query_id is not None:
+        row = _fetchone(
+            "SELECT seller_countries FROM queries WHERE id = %s", (query_id,)
+        )
+        return list(row[0]) if row else []
+    return {
+        row[0]: list(row[1])
+        for row in _fetchall("SELECT id, seller_countries FROM queries")
+    }
+
+
+def get_brand_labels():
+    """Return {query_id: {brand_id (str): title}} for every query."""
+    return {
+        row[0]: row[1] or {}
+        for row in _fetchall("SELECT id, brand_labels FROM queries")
+    }
 
 
 def remove_query_from_db(query_id):
@@ -258,17 +404,71 @@ def remove_all_queries_from_db():
     _execute("DELETE FROM queries")
 
 
-def update_query_in_db(query_id, query, name):
-    """Returns (success, message)."""
+def update_query_in_db(
+    query_id,
+    query,
+    name,
+    brand_labels=None,
+    seller_countries=None,
+    required_words=None,
+    excluded_words=None,
+):
+    """Returns (success, message).
+
+    When the search itself changes (URL, required/excluded words or seller countries), its stored items and seen
+    listings are deleted and it is re-seeded on the next scrape. Renaming only keeps everything.
+    """
     try:
-        updated = _execute(
-            "UPDATE queries SET query = %s, query_name = %s WHERE id = %s",
-            (query, name, query_id),
-        )
+        with _get_pool().connection() as conn:
+            old = conn.execute(
+                "SELECT query, required_words, excluded_words, seller_countries "
+                "FROM queries WHERE id = %s FOR UPDATE",
+                (query_id,),
+            ).fetchone()
+            if old is None:
+                return False, "Query not found."
+            new_values = (query, required_words, excluded_words, seller_countries)
+            search_changed = any(
+                (
+                    new is not None and list(new) != list(current)
+                    if isinstance(new, list | tuple)
+                    else new is not None and new != current
+                )
+                for new, current in zip(new_values, old, strict=True)
+            )
+            conn.execute(
+                "UPDATE queries SET query = %s, query_name = %s WHERE id = %s",
+                (query, name, query_id),
+            )
+            if excluded_words is not None:
+                conn.execute(
+                    "UPDATE queries SET excluded_words = %s WHERE id = %s",
+                    (list(excluded_words), query_id),
+                )
+            if required_words is not None:
+                conn.execute(
+                    "UPDATE queries SET required_words = %s WHERE id = %s",
+                    (list(required_words), query_id),
+                )
+            if seller_countries is not None:
+                conn.execute(
+                    "UPDATE queries SET seller_countries = %s WHERE id = %s",
+                    (list(seller_countries), query_id),
+                )
+            if brand_labels is not None:
+                conn.execute(
+                    "UPDATE queries SET brand_labels = %s WHERE id = %s",
+                    (Jsonb({str(k): v for k, v in brand_labels.items()}), query_id),
+                )
+            if search_changed:
+                conn.execute("DELETE FROM items WHERE query_id = %s", (query_id,))
+                conn.execute("DELETE FROM seen_items WHERE query_id = %s", (query_id,))
+                conn.execute(
+                    "UPDATE queries SET seeded_at = NULL, last_item = NULL WHERE id = %s",
+                    (query_id,),
+                )
     except psycopg.errors.UniqueViolation:
         return False, "Another query already uses this URL."
-    if updated != 1:
-        return False, "Query not found."
     return True, "Query updated."
 
 

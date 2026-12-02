@@ -34,7 +34,7 @@ def clean_db():
 class FakeItem:
     """Minimal stand-in for pyVintedVN.items.item.Item."""
 
-    def __init__(self, id=1, title="Nike Air", timestamp=1_700_000_000, **kwargs):
+    def __init__(self, id=1, title="Nike Air", timestamp=None, **kwargs):
         self.id = id
         self.title = title
         self.brand_title = kwargs.get("brand_title", "Nike")
@@ -45,6 +45,10 @@ class FakeItem:
         self.url = kwargs.get("url", f"https://www.vinted.fr/items/{id}")
         self.raw_timestamp = timestamp
         self.raw_data = {"user": {"id": kwargs.get("user_id", 99)}}
+        self.seller_id = kwargs.get("user_id", 99)
+        self.service_fee = kwargs.get("service_fee")
+        self.total_price = kwargs.get("total_price")
+        self.is_promoted = False
 
 
 @pytest.fixture

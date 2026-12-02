@@ -61,44 +61,262 @@ def test_parameters_and_allowlist(clean_db):
     assert db.get_allowlist() == []
 
 
-def test_clear_item_queue_pipeline(clean_db, fake_item, monkeypatch):
-    db = clean_db
+def _seeded_query(db, seen=()):
     db.add_query_to_db("https://www.vinted.fr/catalog?order=newest_first")
     query_id = db.get_queries()[0][0]
-    db.set_parameters({"banwords": "fake", "message_template": "{price} {brand}"})
+    db.mark_seen(query_id, seen)
+    db.mark_query_seeded(query_id)
+    return query_id
 
-    items = [
-        fake_item(id=3, title="Good", timestamp=300),
-        fake_item(id=2, title="FAKE shoes", timestamp=200),
-        fake_item(id=1, title="Old", timestamp=100),
-    ]
+
+def _run(items, query_id):
     items_queue, out = queue.Queue(), queue.Queue()
     items_queue.put((items, query_id))
     core.clear_item_queue(items_queue, out)
+    return [out.get_nowait() for _ in range(out.qsize())]
 
-    sent = [out.get_nowait() for _ in range(out.qsize())]
-    assert [n["title"] for n in sent] == ["Old", "Good"]
-    assert sent[0]["message"] == "25.0 EUR Nike"
-    assert db.get_last_timestamp(query_id) == 300
 
-    # Same batch again: nothing new.
-    items_queue.put((items, query_id))
-    core.clear_item_queue(items_queue, out)
-    assert out.empty()
+def test_first_scrape_seeds_without_notifying(clean_db, fake_item):
+    db = clean_db
+    db.add_query_to_db("https://www.vinted.fr/catalog?order=newest_first")
+    query_id = db.get_queries()[0][0]
+    db.set_parameters({"banwords": "fake"})
+    items = [fake_item(id=9), fake_item(id=7, title="fake"), fake_item(id=5)]
+    assert _run(items, query_id) == []  # nothing notified
+    assert db.is_query_seeded(query_id)
+    assert db.filter_unseen(query_id, [5, 7, 9, 10]) == {10}
+    # matching listings already online are stored, flagged as not notified
+    rows = db.get_items(limit=10)
+    assert sorted(r[0] for r in rows) == [5, 9]
+    assert all(r[9] is False for r in rows)
+
+    # a later new listing is stored and notified
+    assert len(_run([fake_item(id=10)] + items, query_id)) == 1
+    assert {r[0]: r[9] for r in db.get_items(limit=10)}[10] is True
+
+
+def test_clear_item_queue_pipeline(clean_db, fake_item):
+    db = clean_db
+    query_id = _seeded_query(db, seen=[100, 50])
+    db.set_parameters({"banwords": "fake", "message_template": "{price} {brand}"})
+
+    items = [  # API order: newest first, NOT id order
+        fake_item(id=103, title="Good"),
+        fake_item(id=102, title="FAKE shoes"),
+        fake_item(id=100, title="Already seen"),
+        fake_item(id=60, title="Published late with a low id"),
+        fake_item(id=50, title="Old"),
+    ]
+    sent = _run(items, query_id)
+    assert [n["title"] for n in sent] == ["Published late with a low id", "Good"]
+    assert sent[1]["message"] == "25.0 EUR Nike"
+    assert db.get_total_items_count() == 2
+
+    # Same batch again: nothing new, banned item not retried.
+    assert _run(items, query_id) == []
+
+
+def test_item_found_by_another_query_is_not_renotified(clean_db, fake_item):
+    db = clean_db
+    query_id = _seeded_query(db)
+    db.add_query_to_db("https://www.vinted.fr/catalog?search_text=x&order=newest_first")
+    other_id = db.get_queries()[1][0]
+    db.mark_query_seeded(other_id)
+    assert len(_run([fake_item(id=11)], query_id)) == 1
+    assert _run([fake_item(id=11)], other_id) == []
 
 
 def test_clear_item_queue_allowlist(clean_db, fake_item, monkeypatch):
     db = clean_db
-    db.add_query_to_db("https://www.vinted.fr/catalog?order=newest_first")
-    query_id = db.get_queries()[0][0]
+    query_id = _seeded_query(db)
     db.add_to_allowlist("FR")
     countries = {1: "FR", 2: "DE", 3: "XX"}
     monkeypatch.setattr(core, "get_user_country", lambda uid: countries[uid])
 
+    items = [fake_item(id=i, user_id=i, title=str(i)) for i in (3, 2, 1)]
+    assert sorted(n["title"] for n in _run(items, query_id)) == ["1", "3"]
+
+
+def test_changing_query_url_resets_seen_items(clean_db):
+    db = clean_db
+    query_id = _seeded_query(db, seen=[1, 2])
+    url = db.get_query(query_id)[1]
+    core.process_update_query(query_id, url, "renamed only")
+    assert db.is_query_seeded(query_id)
+    assert db.filter_unseen(query_id, [1, 2]) == set()
+
+    core.process_update_query(
+        query_id, "https://www.vinted.fr/catalog?search_text=new", None
+    )
+    assert not db.is_query_seeded(query_id)
+    assert db.filter_unseen(query_id, [1, 2]) == {1, 2}
+
+
+def test_prune_seen_items(clean_db):
+    db = clean_db
+    _seeded_query(db, seen=[1])
+    assert db.prune_seen_items(days=30) == 0
+    db._execute("UPDATE seen_items SET seen_at = now() - interval '31 days'")
+    assert db.prune_seen_items(days=30) == 1
+
+
+def test_brand_labels_roundtrip(clean_db):
+    db = clean_db
+    assert core.process_query(
+        "https://www.vinted.fr/catalog?brand_ids[]=53", None, {53: "Nike"}
+    )[1]
+    query_id = db.get_queries()[0][0]
+    assert db.get_brand_labels() == {query_id: {"53": "Nike"}}
+    core.process_update_query(
+        query_id,
+        "https://www.vinted.fr/catalog?brand_ids[]=2703",
+        None,
+        {2703: "Jordan"},
+    )
+    assert db.get_brand_labels() == {query_id: {"2703": "Jordan"}}
+
+
+def test_max_price_applies_to_total(clean_db, fake_item):
+    db = clean_db
+    core.process_query("https://www.vinted.fr/catalog?search_text=x&price_to=20", None)
+    query_id = db.get_queries()[0][0]
+    db.mark_query_seeded(query_id)
     items = [
-        fake_item(id=i, user_id=i, timestamp=100 + i, title=str(i)) for i in (3, 2, 1)
+        fake_item(
+            id=1, title="fits", price="18.00", service_fee="1.60", total_price="19.60"
+        ),
+        fake_item(
+            id=2,
+            title="over with fees",
+            price="19.50",
+            service_fee="1.68",
+            total_price="21.18",
+        ),
+        fake_item(id=3, title="no fee info", price="19.00"),
     ]
-    items_queue, out = queue.Queue(), queue.Queue()
-    items_queue.put((items, query_id))
-    core.clear_item_queue(items_queue, out)
-    assert sorted(out.get_nowait()["title"] for _ in range(out.qsize())) == ["1", "3"]
+    assert sorted(n["title"] for n in _run(items, query_id)) == ["fits", "no fee info"]
+    stored = {row[1]: row[8] for row in db.get_items(limit=5)}
+    assert str(stored["fits"]) == "19.60" and stored["no fee info"] is None
+
+
+def test_per_query_seller_countries(clean_db, fake_item, monkeypatch):
+    db = clean_db
+    core.process_query(
+        "https://www.vinted.fr/catalog?search_text=x", None, None, ["FR", "BE"]
+    )
+    query_id = db.get_queries()[0][0]
+    assert db.get_seller_countries(query_id) == ["FR", "BE"]
+    db.mark_query_seeded(query_id)
+    countries = {1: "FR", 2: "DE", 3: "BE", 4: "XX"}
+    monkeypatch.setattr(core, "get_user_country", lambda uid: countries[uid])
+    items = [fake_item(id=i, user_id=i, title=str(i)) for i in (4, 3, 2, 1)]
+    assert sorted(n["title"] for n in _run(items, query_id)) == ["1", "3", "4"]
+
+    url = db.get_query(query_id)[1]
+    core.process_update_query(query_id, url, None, None, [])
+    assert db.get_seller_countries() == {query_id: []}
+
+
+def test_required_words_filter(clean_db, fake_item):
+    db = clean_db
+    core.process_query(
+        "https://www.vinted.fr/catalog?search_text=ryzen", None, None, None, ["3600"]
+    )
+    query_id = db.get_queries()[0][0]
+    assert db.get_required_words(query_id) == ["3600"]
+    db.mark_query_seeded(query_id)
+    items = [
+        fake_item(id=1, title="AMD Ryzen 5 3600"),
+        fake_item(id=2, title="Ventirad AMD Wraith"),
+        fake_item(id=3, title="Ryzen 5 3600X"),
+    ]
+    assert sorted(n["title"] for n in _run(items, query_id)) == [
+        "AMD Ryzen 5 3600",
+        "Ryzen 5 3600X",
+    ]
+    url = db.get_query(query_id)[1]
+    core.process_update_query(query_id, url, None, None, None, ["3600", "processeur"])
+    assert db.get_required_words() == {query_id: ["3600", "processeur"]}
+
+
+def test_excluded_words_filter(clean_db, fake_item):
+    db = clean_db
+    core.process_query(
+        "https://www.vinted.fr/catalog?search_text=ryzen",
+        None,
+        None,
+        None,
+        ["3600"],
+        ["ventirad", "fan"],
+    )
+    query_id = db.get_queries()[0][0]
+    assert db.get_excluded_words(query_id) == ["ventirad", "fan"]
+    db.mark_query_seeded(query_id)
+    items = [
+        fake_item(id=1, title="AMD Ryzen 5 3600"),
+        fake_item(id=2, title="AMD Ryzen 5 3600 cooling FAN"),
+        fake_item(id=3, title="Ventirad Ryzen 5 3600"),
+    ]
+    assert [n["title"] for n in _run(items, query_id)] == ["AMD Ryzen 5 3600"]
+    url = db.get_query(query_id)[1]
+    core.process_update_query(query_id, url, None, None, None, None, ["box"])
+    assert db.get_excluded_words() == {query_id: ["box"]}
+
+
+def test_get_items_sorting(clean_db):
+    db = clean_db
+    db.add_query_to_db("https://www.vinted.fr/catalog?order=newest_first")
+    query_id = db.get_queries()[0][0]
+    db.add_item_to_db(1, "cheap old", query_id, "10.00", 100, None, total_price="11.20")
+    db.add_item_to_db(2, "dear new", query_id, "50.00", 300, None, total_price="53.20")
+    db.add_item_to_db(3, "mid, no fee info", query_id, "30.00", 200, None)
+
+    def titles(sort):
+        return [row[1] for row in db.get_items(limit=10, sort=sort)]
+
+    assert titles("newest") == ["dear new", "mid, no fee info", "cheap old"]
+    assert titles("oldest") == ["cheap old", "mid, no fee info", "dear new"]
+    assert titles("price_asc") == ["cheap old", "mid, no fee info", "dear new"]
+    assert titles("price_desc") == ["dear new", "mid, no fee info", "cheap old"]
+    assert titles("1; DROP TABLE items") == titles("newest")
+    first = db.get_items(limit=10, query_id=query_id, sort="price_asc")[0]
+    assert first[1] == "cheap old"
+
+
+def test_changing_search_filters_clears_its_items(clean_db, fake_item):
+    db = clean_db
+    core.process_query(
+        "https://www.vinted.fr/catalog?search_text=ryzen+5+3600",
+        None,
+        None,
+        None,
+        ["3600"],
+    )
+    query_id = db.get_queries()[0][0]
+    _run([fake_item(id=1, title="Ryzen 5 3600")], query_id)  # seeding stores it
+    assert db.get_total_items_count() == 1
+    url = db.get_query(query_id)[1]
+
+    # rename only: items kept
+    core.process_update_query(query_id, url, "renamed", None, [], ["3600"], [])
+    assert db.get_total_items_count() == 1 and db.is_query_seeded(query_id)
+
+    # required words changed (same URL): items cleared, search re-seeded
+    core.process_update_query(query_id, url, "renamed", None, [], ["5600"], [])
+    assert db.get_total_items_count() == 0 and not db.is_query_seeded(query_id)
+    assert db.filter_unseen(query_id, [1]) == {1}
+
+    # URL changed: same
+    _run([fake_item(id=2, title="Ryzen 5 5600")], query_id)
+    assert db.get_total_items_count() == 1
+    core.process_update_query(
+        query_id,
+        "https://www.vinted.fr/catalog?search_text=ryzen+5+5600",
+        None,
+        None,
+        [],
+        ["5600"],
+        [],
+    )
+    assert db.get_total_items_count() == 0
+    assert core.process_update_query(999, url, None) == ("Query not found.", False)

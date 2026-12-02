@@ -32,8 +32,7 @@ The application is single-user and self-hosted.
 3. **ntfy topics:** on a public server (ntfy.sh), anyone who knows a topic name can read and post to it.
    - Keep the generated random topic.
    - Better: self-host ntfy, or use an account with an access token and a reserved topic.
-4. **RSS feed (port 8080):** it is unauthenticated and reveals your searches. Expose it only on a trusted network or behind an authenticating reverse proxy.
-5. **Proxy lists:** use only sources you trust. Every Vinted request goes through them.
+4. **Proxy lists:** use only sources you trust. Every Vinted request goes through them.
 
 ## Audit
 

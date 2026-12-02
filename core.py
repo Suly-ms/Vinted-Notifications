@@ -5,7 +5,9 @@ import re
 import string
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import requests
@@ -79,13 +81,27 @@ def query_display_name(query_url, query_name):
     return search_text or query_url
 
 
-def process_query(query, name=None):
+def process_query(
+    query,
+    name=None,
+    brand_labels=None,
+    seller_countries=None,
+    required_words=None,
+    excluded_words=None,
+):
     """Add a query. Returns (message, is_new_query)."""
     try:
         processed_query = normalize_query(query)
     except ValueError as e:
         return str(e), False
-    if db.add_query_to_db(processed_query, _clean_name(name)):
+    if db.add_query_to_db(
+        processed_query,
+        _clean_name(name),
+        brand_labels,
+        seller_countries,
+        required_words,
+        excluded_words,
+    ):
         return "Query added.", True
     return "Query already exists.", False
 
@@ -102,14 +118,28 @@ def process_remove_query(query_id):
     return "Query not found.", False
 
 
-def process_update_query(query_id, query, name):
+def process_update_query(
+    query_id,
+    query,
+    name,
+    brand_labels=None,
+    seller_countries=None,
+    required_words=None,
+    excluded_words=None,
+):
     """Returns (message, success)."""
     try:
         processed_query = normalize_query(query)
     except ValueError as e:
         return str(e), False
     success, message = db.update_query_in_db(
-        query_id, processed_query, _clean_name(name)
+        query_id,
+        processed_query,
+        _clean_name(name),
+        brand_labels,
+        seller_countries,
+        required_words,
+        excluded_words,
     )
     return message, success
 
@@ -159,14 +189,15 @@ def get_user_country(profile_id):
 
     country = "XX"
     try:
-        # Users are shared between all Vinted domains, so any locale works.
+        # Users are shared between all Vinted domains: use the site whose cookies the session holds.
+        site = requester.locale
         response = requester.get(
-            f"https://www.vinted.fr/api/v2/users/{int(profile_id)}?localize=false"
+            f"https://{site}/api/v2/users/{int(profile_id)}?localize=false"
         )
         if response.status_code == 429:
             # This endpoint is slower but rate-limited later. One item is enough to read the country.
             response = requester.get(
-                f"https://www.vinted.fr/api/v2/users/{int(profile_id)}/items?page=1&per_page=1"
+                f"https://{site}/api/v2/users/{int(profile_id)}/items?page=1&per_page=1"
             )
             if response.status_code == 200:
                 country = response.json()["items"][0]["user"]["country_iso_code"]
@@ -204,22 +235,34 @@ def new_item_window_minutes(refresh_delay_seconds):
     )
 
 
-def process_items(queue):
-    """Scrape every query once and put ``(new_items, query_id)`` batches in ``queue``.
+def process_items(queue, stop_event=None):
+    """Scrape every query once and put ``(items, query_id)`` batches in ``queue``.
 
-    One failing query is logged and does not stop the others.
+    One failing query is logged and does not stop the others. Returns early when ``stop_event`` is set.
     """
     items_per_query = int(db.get_parameter("items_per_query") or 20)
     refresh_delay = int(db.get_parameter("query_refresh_delay") or 60)
     window = new_item_window_minutes(refresh_delay)
     vinted = Vinted()
+    # A new anonymous session per cycle: an old one keeps receiving the same frozen search results.
+    requester.reset_sessions()
+
+    try:
+        pruned = db.prune_seen_items()
+        if pruned:
+            logger.info(f"Forgot {pruned} listings not seen for 30 days")
+    except Exception as e:
+        logger.error(f"Could not prune seen listings: {e!r}")
 
     for query_id, query_url, _, _ in db.get_queries():
+        if stop_event is not None and stop_event.is_set():
+            return
         try:
             all_items = vinted.items.search(query_url, nbr_items=items_per_query)
+            # Only filters when the API still provides a timestamp; otherwise the id watermark decides.
             data = [item for item in all_items if item.is_new_item(minutes=window)]
             queue.put((data, query_id))
-            logger.info(f"Scraped {len(data)} new items for query {query_id}")
+            logger.info(f"Scraped {len(data)} items for query {query_id}")
         except Exception as e:
             logger.error(f"Error scraping query {query_id}: {e!r}")
 
@@ -231,13 +274,42 @@ class _SafeFormatDict(dict):
         return "{" + key + "}"
 
 
-TEMPLATE_FIELDS = ("title", "price", "brand", "size", "url", "image")
+TEMPLATE_FIELDS = ("title", "price", "fee", "total", "brand", "size", "url", "image")
+
+
+def _money(amount, currency):
+    return f"{amount} {currency}" if amount is not None else None
+
+
+def total_price(item):
+    """Price + buyer protection fee (shipping excluded), as a Decimal, or None if unknown."""
+    try:
+        if getattr(item, "total_price", None) is not None:
+            return Decimal(str(item.total_price))
+        if getattr(item, "service_fee", None) is not None:
+            return Decimal(str(item.price)) + Decimal(str(item.service_fee))
+    except (InvalidOperation, ValueError):
+        pass
+    return None
+
+
+def query_max_price(query_url):
+    """The search's maximum price (``price_to``), which applies to the total, or None."""
+    raw = parse_qs(urlparse(query_url).query).get("price_to", [None])[0]
+    try:
+        return Decimal(raw) if raw else None
+    except InvalidOperation:
+        return None
 
 
 def format_message(template, item):
+    price = _money(item.price, item.currency)
+    total = total_price(item)
     values = _SafeFormatDict(
         title=item.title,
-        price=f"{item.price} {item.currency}",
+        price=price,
+        fee=_money(getattr(item, "service_fee", None), item.currency) or "-",
+        total=_money(total, item.currency) or price,
         brand=item.brand_title or "-",
         size=item.size_title or "-",
         url=item.url,
@@ -264,66 +336,132 @@ def validate_message_template(template):
 
 
 def build_notification(item, template):
-    """Transport-agnostic notification payload consumed by the ntfy and RSS plugins."""
+    """Transport-agnostic notification payload consumed by the ntfy plugin."""
     return {
         "title": item.title,
         "message": format_message(template, item),
         "url": item.url,
         "photo_url": item.photo,
         "price": f"{item.price} {item.currency}",
+        "total": _money(total_price(item), item.currency),
         "brand": item.brand_title,
     }
 
 
-def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
-    """Filter one scraped batch and push notifications for the new items.
+class _QueryFilters:
+    """Filters of one search, loaded once per scraped batch."""
 
-    Order of checks per item (oldest first): already seen for this query, already stored by another query,
-    seller country not allowed, title contains a banword. Errors on one item are logged and skipped.
+    def __init__(self, query_id):
+        self.banwords = db.get_parameter("banwords") or ""
+        self.allowlist = db.get_allowlist()
+        query = db.get_query(query_id)
+        self.max_total = query_max_price(query[1]) if query else None
+        self.seller_countries = db.get_seller_countries(query_id)
+        self.required_words = db.get_required_words(query_id)
+        self.excluded_words = db.get_excluded_words(query_id)
+
+    def accepts(self, item):
+        """True if the item passes the price, title, banword and seller-country filters."""
+        total = total_price(item)
+        if self.max_total is not None and total is not None and total > self.max_total:
+            return False
+        if self.required_words and not contains_all_words(
+            item.title, self.required_words
+        ):
+            return False
+        if self.banwords and contains_banwords(item.title, self.banwords):
+            return False
+        if self.excluded_words and contains_any_word(item.title, self.excluded_words):
+            return False
+        if self.allowlist or self.seller_countries:
+            # Unknown countries ("XX") are let through rather than silently dropped.
+            seller_id = item.seller_id
+            country = get_user_country(seller_id) if seller_id else "XX"
+            if country != "XX" and (
+                (self.allowlist and country not in self.allowlist)
+                or (self.seller_countries and country not in self.seller_countries)
+            ):
+                return False
+        return True
+
+
+def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
+    """Filter one scraped batch, store the matching listings and notify the new ones.
+
+    A listing is new for a query when its id was never seen in that query's results. On the first batch of a
+    query, the matching listings already online are stored (visible in the web UI) but not notified.
+
+    Checks per candidate (oldest first): already stored by another query, total price over the search's maximum,
+    required title words, banwords, seller country. Errors on one item are logged and skipped.
     """
     try:
         data, query_id = items_queue.get(timeout=timeout)
     except Exception:  # queue.Empty
         return
 
-    banwords_str = db.get_parameter("banwords") or ""
+    ids = [item.id for item in data]
+    seeding = not db.is_query_seeded(query_id)
+    candidates = set(ids) if seeding else db.filter_unseen(query_id, ids)
+    db.mark_seen(query_id, ids)
+    if seeding:
+        db.mark_query_seeded(query_id)
+    if not candidates:
+        return
+
+    filters = _QueryFilters(query_id)
     template = db.get_parameter("message_template") or ""
-    allowlist = db.get_allowlist()
+    found_at = int(time.time())
+    stored = 0
 
+    # The API lists newest first: process oldest first.
     for item in reversed(data):
+        if item.id not in candidates:
+            continue
         try:
-            last_query_timestamp = db.get_last_timestamp(query_id)
-            if (
-                last_query_timestamp is not None
-                and last_query_timestamp >= item.raw_timestamp
-            ):
+            if db.is_item_in_db_by_id(item.id) or not filters.accepts(item):
                 continue
-            if db.is_item_in_db_by_id(item.id):
-                db.update_last_timestamp(query_id, item.raw_timestamp)
-                continue
-            if allowlist:
-                seller_id = (item.raw_data.get("user") or {}).get("id")
-                country = get_user_country(seller_id) if seller_id else "XX"
-                if country != "XX" and country not in allowlist:
-                    db.update_last_timestamp(query_id, item.raw_timestamp)
-                    continue
-            if banwords_str and contains_banwords(item.title, banwords_str):
-                db.update_last_timestamp(query_id, item.raw_timestamp)
-                continue
-
             inserted = db.add_item_to_db(
                 id=item.id,
-                timestamp=item.raw_timestamp,
+                timestamp=item.raw_timestamp or found_at,
                 price=item.price,
                 title=item.title,
                 photo_url=item.photo,
                 query_id=query_id,
                 currency=item.currency,
+                service_fee=getattr(item, "service_fee", None),
+                total_price=total_price(item),
+                notified=not seeding,
             )
             if inserted:
-                new_items_queue.put(build_notification(item, template))
+                stored += 1
+                if not seeding:
+                    new_items_queue.put(build_notification(item, template))
         except Exception:
             logger.exception(f"Error processing item {getattr(item, 'id', '?')}")
+
+    if seeding:
+        logger.info(
+            f"Query {query_id}: first scrape, {stored} of {len(ids)} listings online match the filters "
+            "(stored without notification)"
+        )
+
+
+def normalize_text(text):
+    """Lowercase and strip accents, so 'Écran' matches 'ecran'."""
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+
+
+def contains_all_words(title, words):
+    """True if every word appears in ``title`` (case and accents ignored)."""
+    normalized = normalize_text(title)
+    return all(normalize_text(word) in normalized for word in words)
+
+
+def contains_any_word(title, words):
+    """True if any word appears in ``title`` (case and accents ignored)."""
+    normalized = normalize_text(title)
+    return any(normalize_text(word) in normalized for word in words)
 
 
 def contains_banwords(title, banwords_str):
