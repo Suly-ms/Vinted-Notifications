@@ -34,6 +34,20 @@ DATABASE_URL=postgresql://... WEB_UI_PASSWORD=x python vinted_notifications.py
 docker compose up -d --build                    # needs .env (see .env.example)
 ```
 
+## Agent skills
+
+Project skills live in `.claude/skills/` (Claude Code loads them automatically; other agents can read them as playbooks):
+
+| Skill | Use it to |
+| --- | --- |
+| `test` | Run ruff, black and pytest in Docker against a disposable PostgreSQL. |
+| `run-stack` | Build, start, inspect and stop the Docker Compose stack; read logs. |
+| `new-migration` | Add a numbered SQL migration safely. |
+| `add-search-filter` | Add a per-search filter end to end (DB, builder, filtering, UI, tests). |
+| `debug-scraper` | Diagnose empty searches and Vinted API errors. |
+
+Recommended VS Code extensions are listed in `.vscode/extensions.json`.
+
 ## Rules
 
 1. **Run from the repo root.** `logs/` and `migrations/` are relative paths.
