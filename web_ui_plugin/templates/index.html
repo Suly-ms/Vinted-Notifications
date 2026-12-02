@@ -99,17 +99,17 @@
                     <div class="col-md-6">
                         <div class="d-flex justify-content-between align-items-center mb-3">
                             <div>
-                                <h6 class="mb-0">Telegram Bot</h6>
-                                <small class="text-muted">{{ 'Running' if telegram_running else 'Stopped' }}</small>
+                                <h6 class="mb-0">ntfy Notifications</h6>
+                                <small class="text-muted">{{ 'Running' if ntfy_running else 'Stopped' }}</small>
                             </div>
                             <div>
-                                {% if telegram_running %}
-                                <button class="btn btn-sm btn-danger process-control" data-process="telegram"
+                                {% if ntfy_running %}
+                                <button class="btn btn-sm btn-danger process-control" data-process="ntfy"
                                         data-action="stop">
                                     <i class="bi bi-stop-fill"></i> Stop
                                 </button>
                                 {% else %}
-                                <button class="btn btn-sm btn-success process-control" data-process="telegram"
+                                <button class="btn btn-sm btn-success process-control" data-process="ntfy"
                                         data-action="start">
                                     <i class="bi bi-play-fill"></i> Start
                                 </button>
@@ -123,7 +123,7 @@
                                 <h6 class="mb-0">RSS Feed</h6>
                                 <small class="text-muted">
                                     {% if rss_running %}
-                                    <a href="http://localhost:{{ params.rss_port }}/" target="_blank">Running on port {{
+                                    <a href="{{ rss_url }}" target="_blank" rel="noopener">Running on port {{
                                         params.rss_port }}</a>
                                     {% else %}
                                     Stopped
@@ -317,25 +317,7 @@
                 })
                     .then(response => response.json())
                     .then(data => {
-                        // Show alert
-                        const alertClass = data.status === 'success' ? 'success' :
-                            data.status === 'warning' ? 'warning' : 'danger';
-
-                        const alertDiv = document.createElement('div');
-                        alertDiv.className = `alert alert-${alertClass} alert-dismissible fade show flash-message`;
-                        alertDiv.setAttribute('role', 'alert');
-                        alertDiv.innerHTML = `
-                        ${data.message}
-                        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                    `;
-
-                        document.querySelector('.flash-messages').appendChild(alertDiv);
-
-                        // Auto-dismiss after 5 seconds
-                        setTimeout(() => {
-                            const bsAlert = new bootstrap.Alert(alertDiv);
-                            bsAlert.close();
-                        }, 5000);
+                        showAlert(data.message, data.status);
 
                         // Update UI dynamically instead of reloading the page
                         if (data.status === 'success') {
@@ -352,7 +334,12 @@
 
                                 // Update status text for RSS feed with hyperlink
                                 if (process === 'rss') {
-                                    statusContainer.innerHTML = '<a href="http://localhost:{{ params.rss_port }}/" target="_blank">Running on port {{ params.rss_port }}</a>';
+                                    const link = document.createElement('a');
+                                    link.href = {{ rss_url | tojson }};
+                                    link.target = '_blank';
+                                    link.rel = 'noopener';
+                                    link.textContent = 'Running on port {{ params.rss_port | int }}';
+                                    statusContainer.replaceChildren(link);
                                 } else {
                                     statusContainer.textContent = 'Running';
                                 }

@@ -76,37 +76,55 @@
                         <div class="col-md-6">
                             <div class="card h-100">
                                 <div class="card-header d-flex align-items-center">
-                                    <i class="bi bi-telegram me-2 text-info"></i>
-                                    <h5 class="card-title mb-0">Telegram Bot</h5>
+                                    <i class="bi bi-bell me-2 text-info"></i>
+                                    <h5 class="card-title mb-0">ntfy Notifications</h5>
                                 </div>
                                 <div class="card-body">
                                     <div class="mb-3">
                                         <div class="form-check form-switch">
-                                            {% if params.telegram_enabled == 'True' %}
-                                            <input class="form-check-input" type="checkbox" id="telegram_enabled"
-                                                   name="telegram_enabled" checked>
-                                            {% else %}
-                                            <input class="form-check-input" type="checkbox" id="telegram_enabled"
-                                                   name="telegram_enabled">
-                                            {% endif %}
-                                            <label class="form-check-label" for="telegram_enabled">
-                                                Auto Start
-                                            </label>
+                                            <input class="form-check-input" type="checkbox" id="ntfy_enabled"
+                                                   name="ntfy_enabled" {% if params.ntfy_enabled == 'True' %}checked{% endif %}>
+                                            <label class="form-check-label" for="ntfy_enabled">Auto Start</label>
                                         </div>
                                     </div>
                                     <div class="mb-3">
-                                        <label for="telegram_token" class="form-label">Bot Token</label>
-                                        <input type="text" class="form-control" id="telegram_token"
-                                               name="telegram_token" value="{{ params.telegram_token }}">
-                                        <small class="form-text text-muted">Get this from BotFather</small>
+                                        <label for="ntfy_url" class="form-label">Server URL</label>
+                                        <input type="url" class="form-control" id="ntfy_url" name="ntfy_url"
+                                               value="{{ params.ntfy_url }}" required>
+                                        <small class="form-text text-muted">https://ntfy.sh or your self-hosted server</small>
                                     </div>
                                     <div class="mb-3">
-                                        <label for="telegram_chat_id" class="form-label">Chat ID</label>
-                                        <input type="text" class="form-control" id="telegram_chat_id"
-                                               name="telegram_chat_id" value="{{ params.telegram_chat_id }}">
-                                        <small class="form-text text-muted">The chat ID where notifications will be
-                                            sent</small>
+                                        <label for="ntfy_topic" class="form-label">Topic</label>
+                                        <input type="text" class="form-control" id="ntfy_topic" name="ntfy_topic"
+                                               value="{{ params.ntfy_topic }}" pattern="[A-Za-z0-9_\-]{1,64}" required>
+                                        <small class="form-text text-muted">Subscribe to this topic in the ntfy app.
+                                            On a public server anyone who knows the topic can read it: keep it long and random.</small>
                                     </div>
+                                    <div class="mb-3">
+                                        <label for="ntfy_token" class="form-label">Access Token (optional)</label>
+                                        <input type="password" class="form-control" id="ntfy_token" name="ntfy_token"
+                                               autocomplete="new-password"
+                                               placeholder="{{ secret_placeholder ~ ' (unchanged)' if has_ntfy_token else 'tk_...' }}">
+                                        {% if has_ntfy_token %}
+                                        <div class="form-check mt-1">
+                                            <input class="form-check-input" type="checkbox" id="ntfy_token_clear"
+                                                   name="ntfy_token_clear">
+                                            <label class="form-check-label" for="ntfy_token_clear">Remove the saved token</label>
+                                        </div>
+                                        {% endif %}
+                                        <small class="form-text text-muted">Leave empty to keep the current token.</small>
+                                    </div>
+                                    <div class="mb-3">
+                                        <label for="ntfy_priority" class="form-label">Priority</label>
+                                        <select class="form-select" id="ntfy_priority" name="ntfy_priority">
+                                            {% for value, label in [('1', 'Min'), ('2', 'Low'), ('3', 'Default'), ('4', 'High'), ('5', 'Max')] %}
+                                            <option value="{{ value }}" {% if params.ntfy_priority == value %}selected{% endif %}>{{ label }}</option>
+                                            {% endfor %}
+                                        </select>
+                                    </div>
+                                    <button type="button" class="btn btn-outline-secondary btn-sm" id="ntfy-test-btn">
+                                        <i class="bi bi-send me-1"></i> Send test notification (saved settings)
+                                    </button>
                                 </div>
                             </div>
                         </div>
@@ -213,8 +231,8 @@
                                                 <textarea class="form-control" id="message_template"
                                                           name="message_template"
                                                           rows="6">{{ params.message_template }}</textarea>
-                                                <small class="form-text text-muted">Template for notification messages.
-                                                    Available variables: {title}, {price}, {brand}, {image}</small>
+                                                <small class="form-text text-muted">Body of each notification (the item title is the notification title).
+                                                    Available variables: {title}, {price}, {brand}, {size}, {url}, {image}</small>
                                             </div>
                                         </div>
                                         <div class="col-md-12">
@@ -264,16 +282,16 @@
                     <div class="col-md-6">
                         <div class="d-flex justify-content-between align-items-center mb-3">
                             <div>
-                                <h6 class="mb-0">Telegram Bot</h6>
-                                <small class="text-muted process-status" data-process="telegram">Checking
+                                <h6 class="mb-0">ntfy Notifications</h6>
+                                <small class="text-muted process-status" data-process="ntfy">Checking
                                     status...</small>
                             </div>
                             <div>
-                                <button class="btn btn-success process-control" data-process="telegram"
+                                <button class="btn btn-success process-control" data-process="ntfy"
                                         data-action="start">
                                     <i class="bi bi-play-fill"></i> Start
                                 </button>
-                                <button class="btn btn-danger process-control" data-process="telegram"
+                                <button class="btn btn-danger process-control" data-process="ntfy"
                                         data-action="stop">
                                     <i class="bi bi-stop-fill"></i> Stop
                                 </button>
@@ -326,25 +344,7 @@
                 })
                     .then(response => response.json())
                     .then(data => {
-                        // Show alert
-                        const alertClass = data.status === 'success' ? 'success' :
-                            data.status === 'warning' ? 'warning' : 'danger';
-
-                        const alertDiv = document.createElement('div');
-                        alertDiv.className = `alert alert-${alertClass} alert-dismissible fade show flash-message`;
-                        alertDiv.setAttribute('role', 'alert');
-                        alertDiv.innerHTML = `
-                        ${data.message}
-                        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                    `;
-
-                        document.querySelector('.flash-messages').appendChild(alertDiv);
-
-                        // Auto-dismiss after 5 seconds
-                        setTimeout(() => {
-                            const bsAlert = new bootstrap.Alert(alertDiv);
-                            bsAlert.close();
-                        }, 5000);
+                        showAlert(data.message, data.status);
 
                         // Update status
                         checkProcessStatus();
@@ -367,16 +367,16 @@
                 .then(response => response.json())
                 .then(data => {
                     // Update status text
-                    document.querySelector('.process-status[data-process="telegram"]').textContent =
-                        data.telegram ? 'Running' : 'Stopped';
+                    document.querySelector('.process-status[data-process="ntfy"]').textContent =
+                        data.ntfy ? 'Running' : 'Stopped';
                     document.querySelector('.process-status[data-process="rss"]').textContent =
                         data.rss ? 'Running' : 'Stopped';
 
                     // Update button visibility
-                    document.querySelector('.process-control[data-process="telegram"][data-action="start"]').style.display =
-                        data.telegram ? 'none' : 'inline-block';
-                    document.querySelector('.process-control[data-process="telegram"][data-action="stop"]').style.display =
-                        data.telegram ? 'inline-block' : 'none';
+                    document.querySelector('.process-control[data-process="ntfy"][data-action="start"]').style.display =
+                        data.ntfy ? 'none' : 'inline-block';
+                    document.querySelector('.process-control[data-process="ntfy"][data-action="stop"]').style.display =
+                        data.ntfy ? 'inline-block' : 'none';
                     document.querySelector('.process-control[data-process="rss"][data-action="start"]').style.display =
                         data.rss ? 'none' : 'inline-block';
                     document.querySelector('.process-control[data-process="rss"][data-action="stop"]').style.display =
@@ -404,6 +404,16 @@
         // Initial check
         checkProcessStatus();
 
+        // ntfy test notification
+        document.getElementById('ntfy-test-btn').addEventListener('click', function () {
+            this.disabled = true;
+            fetch('/ntfy/test', {method: 'POST'})
+                .then(response => response.json())
+                .then(data => showAlert(data.message, data.status))
+                .catch(() => showAlert('Could not reach the server.', 'error'))
+                .finally(() => { this.disabled = false; });
+        });
+
         // Banwords handling
         const banwordsInput = document.getElementById('banwords-input');
         const addBanwordBtn = document.getElementById('add-banword-btn');
@@ -425,7 +435,11 @@
             const tag = document.createElement('span');
             tag.className = 'badge bg-secondary me-1 mb-1 banword-tag';
             tag.dataset.word = word.trim();
-            tag.innerHTML = `${word.trim()} <i class="bi bi-x-circle" style="cursor: pointer;"></i>`;
+            tag.textContent = word.trim() + ' ';
+            const removeIcon = document.createElement('i');
+            removeIcon.className = 'bi bi-x-circle';
+            removeIcon.style.cursor = 'pointer';
+            tag.appendChild(removeIcon);
 
             // Add click event to remove the tag
             tag.querySelector('i').addEventListener('click', function () {

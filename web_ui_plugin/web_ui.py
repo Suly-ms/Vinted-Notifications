@@ -1,457 +1,487 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify
-import db
-import core
+"""Web control panel.
+
+Security model: HTTP Basic authentication on every route except ``/healthz`` and static files, a per-session
+CSRF token on every state-changing request, and a restrictive Content-Security-Policy.
+"""
+
+import hmac
+import json
 import os
 import re
-from urllib.parse import urlparse, parse_qs
+import secrets
 from datetime import datetime
-from logger import get_logger
+from urllib.parse import urlparse
 
-# Get logger for this module
+from flask import (
+    Flask,
+    Response,
+    abort,
+    flash,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from waitress import serve
+
+import core
+import db
+from logger import get_logger
+from ntfy_plugin import ntfy
+
 logger = get_logger(__name__)
 
-# Create Flask app
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 app = Flask(
     __name__,
-    template_folder=os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "templates"
-    ),
-    static_folder=os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"),
+    template_folder=os.path.join(_BASE_DIR, "templates"),
+    static_folder=os.path.join(_BASE_DIR, "static"),
+)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_bytes(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Strict",
+    MAX_CONTENT_LENGTH=1024 * 1024,
 )
 
-# Secret key for session management
-app.secret_key = os.urandom(24)
+PROCESS_NAMES = ("ntfy", "rss")
+SECRET_PLACEHOLDER = "********"
+LOG_FILE_PATH = os.path.join("logs", "vinted.log")
+LOG_PATTERN = re.compile(
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) - (.+?) - ([A-Z]+) - (.*)"
+)
+LOG_LEVELS = ("all", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' https: data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
+
+
+# ---------------------------------------------------------------------------
+# Authentication, CSRF and headers
+# ---------------------------------------------------------------------------
+
+
+def _credentials():
+    return os.environ.get("WEB_UI_USERNAME", "admin"), os.environ.get(
+        "WEB_UI_PASSWORD", ""
+    )
+
+
+def _is_authorized():
+    username, password = _credentials()
+    if not password:
+        # Never serve the UI without a password (vinted_notifications.py always sets one).
+        return False
+    auth = request.authorization
+    if auth is None or auth.type != "basic":
+        return False
+    return hmac.compare_digest(
+        (auth.username or "").encode(), username.encode()
+    ) & hmac.compare_digest((auth.password or "").encode(), password.encode())
+
+
+def csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    return session["csrf_token"]
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+
+@app.before_request
+def enforce_security():
+    if request.endpoint in ("healthz", "static"):
+        return None
+    if not _is_authorized():
+        return Response(
+            "Authentication required.",
+            401,
+            {"WWW-Authenticate": 'Basic realm="Vinted Notifications", charset="UTF-8"'},
+        )
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        sent = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
+        expected = session.get("csrf_token", "")
+        if not expected or not hmac.compare_digest(sent, expected):
+            logger.warning(f"Rejected request without valid CSRF token: {request.path}")
+            abort(400, "Invalid or missing CSRF token. Reload the page and retry.")
+    return None
+
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("Content-Security-Policy", CSP)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
+@app.route("/healthz")
+def healthz():
+    return "ok"
+
+
+# ---------------------------------------------------------------------------
+# Template helpers
+# ---------------------------------------------------------------------------
 
 
 @app.context_processor
-def inject_version_info():
+def inject_globals():
     is_up_to_date, current_ver, latest_version, github_url = core.check_version()
     return {
         "github_url": github_url,
         "current_version": current_ver,
         "latest_version": latest_version,
         "is_up_to_date": is_up_to_date,
+        "current_year": datetime.now().year,
     }
 
 
-@app.context_processor
-def inject_current_year():
-    return {"current_year": datetime.now().year}
+def _fmt_ts(timestamp):
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _item_url(query_url, item_id):
+    parsed = urlparse(query_url)
+    return f"{parsed.scheme}://{parsed.netloc}/items/{item_id}"
+
+
+def _format_items(rows):
+    return [
+        {
+            "title": row[1],
+            "price": row[2],
+            "currency": row[3],
+            "timestamp": _fmt_ts(row[4]),
+            "query": core.query_display_name(row[5], row[7]),
+            "url": _item_url(row[5], row[0]),
+            "photo_url": row[6],
+        }
+        for row in rows
+    ]
+
+
+def _format_queries(rows):
+    return [
+        {
+            "id": i + 1,
+            "query_id": query_id,
+            "query": query_url,
+            "display": core.query_display_name(query_url, query_name),
+            "last_found_item": _fmt_ts(last_item) if last_item else "Never",
+        }
+        for i, (query_id, query_url, last_item, query_name) in enumerate(rows)
+    ]
+
+
+def _int_arg(name, default, minimum, maximum):
+    try:
+        value = int(request.args.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return min(maximum, max(minimum, value))
+
+
+def _rss_url(params):
+    host = request.host.rsplit(":", 1)[0] if request.host else "localhost"
+    return f"http://{host}:{params.get('rss_port', '8080')}/"
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
 
 
 @app.route("/")
 def index():
-    # Get parameters
     params = db.get_all_parameters()
-
-    # Get queries
-    queries = db.get_queries()
-    formatted_queries = []
-    for i, query in enumerate(queries):
-        parsed_query = urlparse(query[1])
-        query_params = parse_qs(parsed_query.query)
-        query_name = (
-            query[3]
-            if query[3] is not None
-            else query_params.get("search_text", [None])[0]
-        )
-
-        # Get the last timestamp for this query
-        try:
-            last_timestamp = db.get_last_timestamp(query[0])
-            last_found_item = datetime.fromtimestamp(last_timestamp).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-        except Exception as e:
-            logger.debug(f"Error getting last timestamp for query {query[0]}: {e}")
-            last_found_item = "Never"
-
-        formatted_queries.append(
-            {
-                "id": i + 1,
-                "query_id": query[0],
-                "query": query[1],
-                "display": query_name if query_name else query[1],
-                "last_found_item": last_found_item,
-            }
-        )
-
-    # Get recent items
-    items = db.get_items(limit=10)
-    formatted_items = []
-    for item in items:
-        formatted_items.append(
-            {
-                "title": item[1],
-                "price": item[2],
-                "currency": item[3],
-                "timestamp": datetime.fromtimestamp(item[4]).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                ),
-                "query": item[5],
-                "photo_url": item[6],
-                "url": f"{urlparse(item[5]).scheme}://{urlparse(item[5]).netloc}/items/{item[0]}",
-            }
-        )
-
-    # Get process status from the database
-    telegram_running = db.get_parameter("telegram_process_running") == "True"
-    rss_running = db.get_parameter("rss_process_running") == "True"
-
-    # Get statistics for the dashboard
+    last_item = db.get_last_found_item()
     stats = {
         "total_items": db.get_total_items_count(),
         "total_queries": db.get_total_queries_count(),
         "items_per_day": db.get_items_per_day(),
+        "last_item": _format_items([last_item])[0] if last_item else None,
     }
-
-    # Get the last found item
-    last_item = db.get_last_found_item()
-    if last_item:
-        stats["last_item"] = {
-            "title": last_item[1],
-            "price": last_item[2],
-            "currency": last_item[3],
-            "timestamp": datetime.fromtimestamp(last_item[4]).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            ),
-            "query": last_item[5],
-            "photo_url": last_item[6],
-            "url": f"{urlparse(last_item[5]).scheme}://{urlparse(last_item[5]).netloc}/items/{last_item[0]}"
-        }
-    else:
-        stats["last_item"] = None
-
     return render_template(
         "index.html",
         params=params,
-        queries=formatted_queries,
-        items=formatted_items,
-        telegram_running=telegram_running,
-        rss_running=rss_running,
+        queries=_format_queries(db.get_queries()),
+        items=_format_items(db.get_items(limit=10)),
+        ntfy_running=params.get("ntfy_process_running") == "True",
+        rss_running=params.get("rss_process_running") == "True",
+        rss_url=_rss_url(params),
         stats=stats,
     )
 
 
 @app.route("/queries")
 def queries():
-    # Get queries
-    all_queries = db.get_queries()
-    formatted_queries = []
-    for i, query in enumerate(all_queries):
-        parsed_query = urlparse(query[1])
-        query_params = parse_qs(parsed_query.query)
-        query_name = (
-            query[3]
-            if query[3] is not None
-            else query_params.get("search_text", [None])[0]
-        )
-
-        # Get the last timestamp for this query
-        try:
-            last_timestamp = db.get_last_timestamp(query[0])
-            last_found_item = datetime.fromtimestamp(last_timestamp).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-        except Exception as e:
-            logger.debug(f"Error getting last timestamp for query {query[0]}: {e}")
-            last_found_item = "Never"
-
-        formatted_queries.append(
-            {
-                "id": i + 1,
-                "query_id": query[0],
-                "query": query[1],
-                "display": query_name if query_name else query[1],
-                "last_found_item": last_found_item,
-            }
-        )
-
-    return render_template("queries.html", queries=formatted_queries)
+    return render_template("queries.html", queries=_format_queries(db.get_queries()))
 
 
 @app.route("/add_query", methods=["POST"])
 def add_query():
-    query = request.form.get("query")
-    query_name = request.form.get("query_name", "").strip()
-    if query:
-        message, is_new_query = core.process_query(
-            query, name=query_name if query_name != "" else None
-        )
-        if is_new_query:
-            flash(f"Query added: {query}", "success")
-        else:
-            flash(message, "warning")
-    else:
+    query = request.form.get("query", "")
+    if not query.strip():
         flash("No query provided", "error")
-
+        return redirect(url_for("queries"))
+    message, is_new_query = core.process_query(query, request.form.get("query_name"))
+    flash(message, "success" if is_new_query else "warning")
     return redirect(url_for("queries"))
 
 
 @app.route("/remove_query/<int:query_id>", methods=["POST"])
 def remove_query(query_id):
-    message, success = core.process_remove_query(str(query_id))
-    if success:
-        flash("Query removed", "success")
-    else:
-        flash(message, "error")
-
+    message, success = core.process_remove_query(query_id)
+    flash(message, "success" if success else "error")
     return redirect(url_for("queries"))
 
 
 @app.route("/remove_query/all", methods=["POST"])
 def remove_all_queries():
     message, success = core.process_remove_query("all")
-    if success:
-        flash("All queries removed", "success")
-    else:
-        flash(message, "error")
-
+    flash(message, "success" if success else "error")
     return redirect(url_for("queries"))
 
 
 @app.route("/update_query/<int:query_id>", methods=["POST"])
 def update_query(query_id):
-    query = request.form.get("query")
-    query_name = request.form.get("query_name", "").strip()
-
-    if query:
-        message, success = core.process_update_query(
-            query_id, query, name=query_name if query_name != "" else None
-        )
-        if success:
-            flash("Query updated", "success")
-        else:
-            flash(message, "error")
-    else:
+    query = request.form.get("query", "")
+    if not query.strip():
         flash("No query provided", "error")
-
+        return redirect(url_for("queries"))
+    message, success = core.process_update_query(
+        query_id, query, request.form.get("query_name")
+    )
+    flash(message, "success" if success else "error")
     return redirect(url_for("queries"))
 
 
 @app.route("/items")
 def items():
-    query_id = request.args.get("query", "")  # Default to empty string instead of None
-    limit = int(request.args.get("limit", 50))
+    limit = _int_arg("limit", 50, 1, 500)
+    selected = request.args.get("query", "")
+    query_id = int(selected) if selected.isdigit() else None
 
-    # Get items
-    query_string = None
-    if query_id:
-        # Get the actual query string for the given ID
-        queries = db.get_queries()
-        for q in queries:
-            if str(q[0]) == query_id:
-                query_string = q[1]
-                break
-
-    items_data = db.get_items(limit=limit, query=query_string)
-    formatted_items = []
-
-    for item in items_data:
-        formatted_items.append(
-            {
-                "title": item[1],
-                "price": item[2],
-                "currency": item[3],
-                "timestamp": datetime.fromtimestamp(item[4]).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                ),
-                # Ugly Ugly Ugly very Ugly eeew but I have to do a proper migration of existing db later else it'll break
-                # Eeew bad me >:c
-                "query": (
-                    item[7] if item[7] else parse_qs(urlparse(item[5]).query).get("search_text", [None])[0]
-                    if parse_qs(urlparse(item[5]).query).get("search_text", [None])[0]
-                    else item[5]
-                ),
-                "url": f"{urlparse(item[5]).scheme}://{urlparse(item[5]).netloc}/items/{item[0]}",
-                "photo_url": item[6],
-            }
-        )
-
-    # Get queries for filter dropdown
-    queries = db.get_queries()
-    formatted_queries = []
-    selected_query_display = None
-    for i, q in enumerate(queries):
-        parsed_query = urlparse(q[1])
-        query_params = parse_qs(parsed_query.query)
-        query_name = (
-            q[3] if q[3] is not None else query_params.get("search_text", [None])[0]
-        )
-        display_name = query_name if query_name else q[0]
-        # Store display name for selected query
-        if query_id == str(q[0]):
-            selected_query_display = display_name
-        formatted_queries.append(
-            {"id": i + 1, "query_id": q[0], "query": q[1], "display": display_name}
-        )
-
+    formatted_queries = _format_queries(db.get_queries())
+    selected_query_display = next(
+        (q["display"] for q in formatted_queries if q["query_id"] == query_id), None
+    )
     return render_template(
         "items.html",
-        items=formatted_items,
+        items=_format_items(db.get_items(limit=limit, query_id=query_id)),
         queries=formatted_queries,
-        selected_query=query_id,
+        selected_query=selected,
         selected_query_display=selected_query_display,
         limit=limit,
     )
 
 
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+
 @app.route("/config")
 def config():
     params = db.get_all_parameters()
-    return render_template("config.html", params=params)
+    has_ntfy_token = bool(params.get("ntfy_token"))
+    params["ntfy_token"] = ""  # never send secrets back to the browser
+    return render_template(
+        "config.html",
+        params=params,
+        has_ntfy_token=has_ntfy_token,
+        secret_placeholder=SECRET_PLACEHOLDER,
+    )
+
+
+def _validate_int(form, key, minimum, maximum, label, errors):
+    raw = form.get(key, "").strip()
+    if not raw.isdigit() or not minimum <= int(raw) <= maximum:
+        errors.append(f"{label} must be an integer between {minimum} and {maximum}.")
+        return None
+    return str(int(raw))
+
+
+def validate_config_form(form):
+    """Return (values_to_save, errors). Nothing is saved when errors is non-empty."""
+    errors = []
+    values = {
+        "ntfy_enabled": str("ntfy_enabled" in form),
+        "rss_enabled": str("rss_enabled" in form),
+        "check_proxies": str("check_proxies" in form),
+        "banwords": form.get("banwords", ""),
+        "proxy_list": form.get("proxy_list", "").strip(),
+    }
+
+    for key, minimum, maximum, label in (
+        ("items_per_query", 1, 96, "Items per query"),
+        ("query_refresh_delay", 10, 86400, "Query refresh delay"),
+        ("rss_port", 1024, 65535, "RSS port"),
+        ("rss_max_items", 1, 10000, "RSS maximum items"),
+        ("ntfy_priority", 1, 5, "ntfy priority"),
+    ):
+        values[key] = _validate_int(form, key, minimum, maximum, label, errors)
+
+    ntfy_url = form.get("ntfy_url", "").strip().rstrip("/")
+    ntfy_topic = form.get("ntfy_topic", "").strip()
+    for error in (ntfy.validate_server_url(ntfy_url), ntfy.validate_topic(ntfy_topic)):
+        if error:
+            errors.append(error)
+    values["ntfy_url"], values["ntfy_topic"] = ntfy_url, ntfy_topic
+    if "ntfy_token_clear" in form:
+        values["ntfy_token"] = ""
+    elif form.get("ntfy_token", "").strip():
+        values["ntfy_token"] = form["ntfy_token"].strip()
+
+    proxy_list_link = form.get("proxy_list_link", "").strip()
+    if proxy_list_link and urlparse(proxy_list_link).scheme not in ("http", "https"):
+        errors.append("Proxy list link must be an http(s) URL.")
+    values["proxy_list_link"] = proxy_list_link
+
+    template = form.get("message_template", "")
+    template_error = core.validate_message_template(template)
+    if template_error:
+        errors.append(template_error)
+    values["message_template"] = template
+
+    try:
+        user_agents = json.loads(form.get("user_agents", "[]") or "[]")
+        if not isinstance(user_agents, list) or not all(
+            isinstance(ua, str) for ua in user_agents
+        ):
+            raise ValueError
+        values["user_agents"] = json.dumps(user_agents, indent=4)
+    except ValueError:
+        errors.append("User agents must be a JSON array of strings.")
+    try:
+        headers = json.loads(form.get("default_headers", "{}") or "{}")
+        if not isinstance(headers, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+        ):
+            raise ValueError
+        values["default_headers"] = json.dumps(headers)
+    except ValueError:
+        errors.append("Default headers must be a JSON object of strings.")
+
+    return values, errors
 
 
 @app.route("/update_config", methods=["POST"])
 def update_config():
-    # Update Telegram parameters
-    telegram_enabled = "telegram_enabled" in request.form
-    db.set_parameter("telegram_enabled", str(telegram_enabled))
-    db.set_parameter("telegram_token", request.form.get("telegram_token", ""))
-    db.set_parameter("telegram_chat_id", request.form.get("telegram_chat_id", ""))
+    values, errors = validate_config_form(request.form)
+    if errors:
+        for error in errors:
+            flash(error, "error")
+        flash("Configuration not saved.", "warning")
+        return redirect(url_for("config"))
 
-    # Update RSS parameters
-    rss_enabled = "rss_enabled" in request.form
-    db.set_parameter("rss_enabled", str(rss_enabled))
-    db.set_parameter("rss_port", request.form.get("rss_port", "8080"))
-    db.set_parameter("rss_max_items", request.form.get("rss_max_items", "100"))
-
-    # Update System parameters
-    db.set_parameter("items_per_query", request.form.get("items_per_query", "20"))
-    db.set_parameter(
-        "query_refresh_delay", request.form.get("query_refresh_delay", "60")
-    )
-    db.set_parameter("banwords", request.form.get("banwords", ""))
-
-    # Update Proxy parameters
-    check_proxies = "check_proxies" in request.form
-    db.set_parameter("check_proxies", str(check_proxies))
-    db.set_parameter("proxy_list", request.form.get("proxy_list", ""))
-    db.set_parameter("proxy_list_link", request.form.get("proxy_list_link", ""))
-
-    # Update Advanced parameters
-    db.set_parameter("message_template", request.form.get("message_template", ""))
-    db.set_parameter("user_agents", request.form.get("user_agents", "[]"))
-    db.set_parameter("default_headers", request.form.get("default_headers", "{}"))
-
-    # Reset proxy cache to force refresh on next use
-    db.set_parameter("last_proxy_check_time", "1")
-    logger.info("Proxy settings updated, cache reset")
-
+    # Force a proxy re-check on next use.
+    values["last_proxy_check_time"] = "1"
+    db.set_parameters(values)
+    logger.info("Configuration updated")
     flash("Configuration updated", "success")
     return redirect(url_for("config"))
 
 
+@app.route("/ntfy/test", methods=["POST"])
+def ntfy_test():
+    try:
+        ntfy.send_notification(
+            {
+                "title": "Vinted Notifications",
+                "message": "Test notification: ntfy is configured correctly.",
+                "url": None,
+                "photo_url": None,
+            }
+        )
+    except ntfy.NtfyError as e:
+        return jsonify({"status": "error", "message": str(e)})
+    return jsonify({"status": "success", "message": "Test notification sent."})
+
+
 @app.route("/control/<process_name>/<action>", methods=["POST"])
 def control_process(process_name, action):
-    if process_name not in ["telegram", "rss"]:
+    if process_name not in PROCESS_NAMES:
         return jsonify({"status": "error", "message": "Invalid process name"})
+    if action not in ("start", "stop"):
+        return jsonify({"status": "error", "message": "Invalid action"})
+
+    key = f"{process_name}_process_running"
+    running = db.get_parameter(key) == "True"
+    label = "ntfy notifications" if process_name == "ntfy" else "RSS feed"
 
     if action == "start":
-        if process_name == "telegram":
-            # Check current status
-            if db.get_parameter("telegram_process_running") == "True":
+        if running:
+            return jsonify({"status": "warning", "message": f"{label} already running"})
+        if process_name == "ntfy":
+            params = db.get_all_parameters()
+            error = ntfy.validate_server_url(
+                params.get("ntfy_url")
+            ) or ntfy.validate_topic(params.get("ntfy_topic"))
+            if error:
                 return jsonify(
-                    {"status": "warning", "message": "Telegram bot already running"}
+                    {"status": "error", "message": f"Configure ntfy first: {error}"}
                 )
+        db.set_parameter(key, "True")
+    else:
+        if not running:
+            return jsonify({"status": "warning", "message": f"{label} not running"})
+        db.set_parameter(key, "False")
 
-            # Check if telegram_token and telegram_chat_id are set
-            telegram_token = db.get_parameter("telegram_token")
-            telegram_chat_id = db.get_parameter("telegram_chat_id")
-            if not telegram_token or not telegram_chat_id:
-                return jsonify(
-                    {
-                        "status": "error",
-                        "message": "Please set Telegram token and chat ID in the configuration panel before starting the Telegram process",
-                    }
-                )
-
-            # Update process status in the database
-            # The manager process will detect this and start the process
-            db.set_parameter("telegram_process_running", "True")
-            logger.info("Telegram bot process start requested")
-            return jsonify(
-                {"status": "success", "message": "Telegram bot start requested"}
-            )
-
-        elif process_name == "rss":
-            # Check current status
-            if db.get_parameter("rss_process_running") == "True":
-                return jsonify(
-                    {"status": "warning", "message": "RSS feed already running"}
-                )
-
-            # Update process status in the database
-            # The manager process will detect this and start the process
-            db.set_parameter("rss_process_running", "True")
-            logger.info("RSS feed process start requested")
-            return jsonify({"status": "success", "message": "RSS feed start requested"})
-
-    elif action == "stop":
-        if process_name == "telegram":
-            # Check current status
-            if db.get_parameter("telegram_process_running") != "True":
-                return jsonify(
-                    {"status": "warning", "message": "Telegram bot not running"}
-                )
-
-            # Update process status in the database
-            # The manager process will detect this and stop the process
-            db.set_parameter("telegram_process_running", "False")
-            logger.info("Telegram bot process stop requested")
-            return jsonify(
-                {"status": "success", "message": "Telegram bot stop requested"}
-            )
-
-        elif process_name == "rss":
-            # Check current status
-            if db.get_parameter("rss_process_running") != "True":
-                return jsonify({"status": "warning", "message": "RSS feed not running"})
-
-            # Update process status in the database
-            # The manager process will detect this and stop the process
-            db.set_parameter("rss_process_running", "False")
-            logger.info("RSS feed process stop requested")
-            return jsonify({"status": "success", "message": "RSS feed stop requested"})
-
-    return jsonify({"status": "error", "message": "Invalid action"})
+    logger.info(f"{label} {action} requested")
+    return jsonify({"status": "success", "message": f"{label} {action} requested"})
 
 
 @app.route("/control/status", methods=["GET"])
 def process_status():
-    # Get process status from the database
-    telegram_running = db.get_parameter("telegram_process_running") == "True"
-    rss_running = db.get_parameter("rss_process_running") == "True"
+    params = db.get_all_parameters()
+    return jsonify(
+        {
+            name: params.get(f"{name}_process_running") == "True"
+            for name in PROCESS_NAMES
+        }
+    )
 
-    return jsonify({"telegram": telegram_running, "rss": rss_running})
+
+# ---------------------------------------------------------------------------
+# Allowlist
+# ---------------------------------------------------------------------------
 
 
 @app.route("/allowlist")
 def allowlist():
-    countries = db.get_allowlist()
-    if countries == 0:
-        countries = []
-
-    return render_template("allowlist.html", countries=countries)
+    return render_template("allowlist.html", countries=db.get_allowlist())
 
 
 @app.route("/add_country", methods=["POST"])
 def add_country():
     country = request.form.get("country", "").strip()
-    if country:
-        message, country_list = core.process_add_country(country)
-        flash(message, "success" if "added" in message else "warning")
-    else:
+    if not country:
         flash("No country provided", "error")
-
+    else:
+        message, success = core.process_add_country(country)
+        flash(message, "success" if success else "warning")
     return redirect(url_for("allowlist"))
 
 
 @app.route("/remove_country/<country>", methods=["POST"])
 def remove_country(country):
-    message, country_list = core.process_remove_country(country)
-    flash(message, "success")
-
+    message, success = core.process_remove_country(country)
+    flash(message, "success" if success else "error")
     return redirect(url_for("allowlist"))
 
 
@@ -459,8 +489,41 @@ def remove_country(country):
 def clear_allowlist():
     db.clear_allowlist()
     flash("Allowlist cleared", "success")
-
     return redirect(url_for("allowlist"))
+
+
+# ---------------------------------------------------------------------------
+# Logs
+# ---------------------------------------------------------------------------
+
+# Parsed log entries, newest first, cached until the file changes.
+_log_cache = {"key": None, "entries": []}
+
+
+def _read_log_entries():
+    try:
+        stat = os.stat(LOG_FILE_PATH)
+    except FileNotFoundError:
+        return []
+    key = (stat.st_mtime_ns, stat.st_size)
+    if _log_cache["key"] != key:
+        entries = []
+        with open(LOG_FILE_PATH, "r", encoding="utf-8", errors="replace") as file:
+            for line in file:
+                match = LOG_PATTERN.match(line.rstrip("\n"))
+                if match:
+                    timestamp, module, level, message = match.groups()
+                    entries.append(
+                        {
+                            "timestamp": timestamp,
+                            "module": module.strip(),
+                            "level": level,
+                            "message": message,
+                        }
+                    )
+        entries.reverse()
+        _log_cache.update(key=key, entries=entries)
+    return _log_cache["entries"]
 
 
 @app.route("/logs")
@@ -470,75 +533,33 @@ def logs():
 
 @app.route("/api/logs")
 def api_logs():
-    offset = int(request.args.get("offset", 0))
-    limit = int(request.args.get("limit", 100))
+    offset = _int_arg("offset", 0, 0, 10**7)
+    limit = _int_arg("limit", 100, 1, 1000)
     level_filter = request.args.get("level", "all")
-
-    log_file_path = os.path.join("logs", "vinted.log")
-
-    if not os.path.exists(log_file_path):
-        return jsonify({"logs": [], "total": 0})
-
-    # Parse log file
-    log_entries = []
-    total_matching_entries = 0
+    if level_filter not in LOG_LEVELS:
+        level_filter = "all"
 
     try:
-        with open(log_file_path, "r", encoding="utf-8") as file:
-            # Read all lines from the file
-            all_lines = file.readlines()
-
-            # Process lines in reverse order (newest first)
-            all_lines.reverse()
-
-            # Regular expression to parse log lines
-            # Format: 2023-09-15 12:34:56,789 - module_name - LEVEL - Message
-            log_pattern = r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) - ([^-]+) - ([A-Z]+) - (.+)"
-
-            current_entry = 0
-
-            for line in all_lines:
-                match = re.match(log_pattern, line.strip())
-                if match:
-                    timestamp, module, level, message = match.groups()
-
-                    # Apply level filter if specified
-                    if level_filter != "all" and level != level_filter:
-                        continue
-
-                    total_matching_entries += 1
-
-                    # Skip entries before offset
-                    if total_matching_entries <= offset:
-                        continue
-
-                    # Add entry if within limit
-                    if current_entry < limit:
-                        log_entries.append(
-                            {
-                                "timestamp": timestamp,
-                                "module": module.strip(),
-                                "level": level,
-                                "message": message,
-                            }
-                        )
-                        current_entry += 1
-
-                    # Stop if we've reached the limit
-                    if current_entry >= limit:
-                        break
-    except Exception as e:
+        entries = _read_log_entries()
+    except OSError as e:
         logger.error(f"Error reading log file: {e}")
-        return jsonify({"logs": [], "total": 0, "error": str(e)})
+        return jsonify({"logs": [], "total": 0, "error": "Could not read log file"})
 
-    return jsonify({"logs": log_entries, "total": total_matching_entries})
+    if level_filter != "all":
+        entries = [e for e in entries if e["level"] == level_filter]
+    return jsonify({"logs": entries[offset : offset + limit], "total": len(entries)})
 
 
-def web_ui_process():
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def web_ui_process(host="127.0.0.1", port=8000):
     logger.info("Web UI process started")
     try:
-        app.run(host="0.0.0.0", port=8000, debug=False)
+        serve(app, host=host, port=port, threads=4, ident=None)
     except (KeyboardInterrupt, SystemExit):
         logger.info("Web UI process stopped")
-    except Exception as e:
-        logger.error(f"Error in web UI process: {e}", exc_info=True)
+    except Exception:
+        logger.exception("Error in web UI process")

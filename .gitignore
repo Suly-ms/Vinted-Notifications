@@ -1,6 +1,12 @@
-
 /.idea
-vinted.db
-/__pycache__
-/logs/vinted.log
-/vinted_notifications.db
+/.vscode
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+/logs/
+/data/
+*.db
+.env

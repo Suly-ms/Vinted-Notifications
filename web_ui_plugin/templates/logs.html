@@ -152,12 +152,17 @@
                                 row.classList.add('table-warning');
                             }
 
-                            row.innerHTML = `
-                                <td>${log.timestamp}</td>
-                                <td><span class="badge log-${log.level.toLowerCase()}">${log.level}</span></td>
-                                <td>${log.module}</td>
-                                <td class="log-entry">${log.message}</td>
-                            `;
+                            // Log lines contain user-supplied and remote data: insert as text only.
+                            const levelBadge = document.createElement('span');
+                            levelBadge.className = 'badge log-' + String(log.level).toLowerCase().replace(/[^a-z]/g, '');
+                            levelBadge.textContent = log.level;
+                            const cells = [log.timestamp, levelBadge, log.module, log.message].map((value, index) => {
+                                const td = document.createElement('td');
+                                if (index === 3) td.className = 'log-entry';
+                                if (value instanceof Node) td.appendChild(value); else td.textContent = value;
+                                return td;
+                            });
+                            row.append(...cells);
                             logEntries.appendChild(row);
                         });
 

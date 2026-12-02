@@ -1,14 +1,39 @@
-version: '3.8'
+# Copy .env.example to .env and set the passwords before the first start:
+#   cp .env.example .env && docker compose up -d --build
 
 services:
-  vinted-notifications:
-    image: fuyucch1/vinted-notifications:latest
-    pull_policy: always
-    ports:
-      - "8000:8000"
-      - "8080:8080"
+  db:
+    image: postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-vinted}
+      POSTGRES_USER: ${POSTGRES_USER:-vinted}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
-      - VN_data:/app/data
+      - VN_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    # No published port: only the app container can reach the database.
+
+  vinted-notifications:
+    build: .
+    image: vinted-notifications:local
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-vinted}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-vinted}
+      WEB_UI_USERNAME: ${WEB_UI_USERNAME:-admin}
+      WEB_UI_PASSWORD: ${WEB_UI_PASSWORD:?Set WEB_UI_PASSWORD in .env}
+      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:-}
+    ports:
+      # Loopback only. Use a reverse proxy, SSH tunnel or VPN for remote access.
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8080:8080"
+    volumes:
       - VN_logs:/app/logs
     restart: unless-stopped
     read_only: true
@@ -16,5 +41,5 @@ services:
       - /tmp
 
 volumes:
-  VN_data:
+  VN_pgdata:
   VN_logs:

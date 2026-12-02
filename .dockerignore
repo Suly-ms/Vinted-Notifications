@@ -44,3 +44,9 @@ docker-compose.yml
 .vscode/
 *.swp
 *.swo
+# Secrets and local tooling
+.env
+.venv/
+.pytest_cache/
+.ruff_cache/
+tests/

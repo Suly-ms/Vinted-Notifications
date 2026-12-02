@@ -1,282 +1,160 @@
 # Vinted-Notifications
 
-A real-time notification system for Vinted listings that works across all Vinted country domains. Get instant alerts
-when items matching your search criteria are posted.
+A real-time notification system for Vinted listings that works across all Vinted country domains. Get a push
+notification on your phone, through [ntfy](https://ntfy.sh), when an item matching your search is posted.
 
 ![Vinted-Notifications](https://github.com/user-attachments/assets/f2788511-5a8a-4a8d-8198-a4135081a3d8)
 
+> **Version 2.0** replaces the Telegram bot with ntfy and SQLite with PostgreSQL. To upgrade from 1.x, see
+> [Upgrading from 1.x](#upgrading-from-1x).
+
 ---
 
-## ⚡ Quickstart
+## Features
 
-If you just want to get started fast with Docker Compose:
+- **Web UI**: manage queries, filters and settings from your browser, behind a login.
+- **Multi-country**: works on every Vinted domain.
+- **Push notifications with ntfy**: on the public ntfy.sh server or your own. Each notification shows the item photo and opens the listing.
+- **Multiple queries**: paste any Vinted search URL, filters included.
+- **Seller country allowlist** and **banned words** filters.
+- **RSS feed** for any RSS reader.
+- **Proxy support**: HTTP and SOCKS proxies, either a fixed list or a list fetched from a URL.
+
+---
+
+## Quickstart (Docker Compose)
+
+Prerequisites: Docker with the Compose plugin.
 
 ```bash
-curl -O https://raw.githubusercontent.com/Fuyucch1/Vinted-Notifications/main/docker-compose.yml
-docker-compose up -d
+git clone <this repository> vinted-notifications
+cd vinted-notifications
+cp .env.example .env
+# Edit .env: set POSTGRES_PASSWORD and WEB_UI_PASSWORD (for example with: openssl rand -hex 24)
+docker compose up -d --build
 ```
 
-Then open [http://localhost:8000](http://localhost:8000) in your browser.
+Then:
+
+1. Open <http://localhost:8000> and log in with `WEB_UI_USERNAME` / `WEB_UI_PASSWORD` from `.env`.
+2. Go to **Configuration → ntfy Notifications**.
+   - A random topic is pre-filled. Keep it, or set your own server, topic and access token.
+   - Click **Send test notification** to check the setup.
+3. In the [ntfy app](https://ntfy.sh/docs/subscribe/phone/) (Android, iOS or web), subscribe to the same server and topic.
+4. Start **ntfy Notifications** from the dashboard, and enable **Auto Start** so it starts with the app.
+5. Add a query: paste a Vinted search URL in **Queries**.
+
+The web UI and the RSS feed are published on `127.0.0.1` only. For remote access, read [SECURITY.md](SECURITY.md).
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql://vinted:vinted@localhost:5432/vinted` | PostgreSQL connection string (set by Compose) |
+| `WEB_UI_USERNAME` | `admin` | Web UI login |
+| `WEB_UI_PASSWORD` | random, printed at startup | Web UI password. **Set it.** |
+| `FLASK_SECRET_KEY` | random per start | Keeps web sessions valid across restarts |
+| `BIND_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | Address of the web UI and RSS servers |
+| `WEB_UI_PORT` | `8000` | Web UI port |
+| `DB_POOL_MAX_SIZE` | `5` | Connections per process |
 
 ---
 
-## 📋 Features
+## Running without Docker
 
-- **Web UI**: Manage everything through an intuitive web interface
-- **Multi-Country Support**: Works on all Vinted domains regardless of country
-- **Real-Time Notifications**: Get instant alerts for new listings
-- **Multiple Search Queries**: Monitor multiple search terms simultaneously
-- **Country Filtering**: Filter items by seller's country of origin
-- **RSS Feed**: Subscribe to your search results with any RSS reader
-- **Telegram Integration**: Receive notifications directly in Telegram
+Prerequisites: Python 3.12 or later, and a PostgreSQL 14+ database.
+
+```bash
+pip install -r requirements.txt
+export DATABASE_URL=postgresql://vinted:secret@localhost:5432/vinted
+export WEB_UI_PASSWORD=choose-one
+python vinted_notifications.py
+```
+
+The schema is created automatically on first start (`migrations/`).
 
 ---
 
-## 📦 Installation
-
-### Option 1: Docker Run (Simplest)
-
-#### Prerequisites
-
-- Docker installed on your system
-- Telegram bot token (for Telegram notifications)
-
-#### Setup with Docker Run
-
-1. **Create directories for persistent data**
-
-   ```bash
-   mkdir -p data logs
-   ```
-
-2. **Run the container**
-
-   ```bash
-   docker run -d \
-     --name vinted-notifications \
-     -p 8000:8000 \
-     -p 8080:8080 \
-     -v "$(pwd)/data:/app/data" \
-     -v "$(pwd)/logs:/app/logs" \
-     --restart unless-stopped \
-     fuyucch1/vinted-notifications:latest
-   ```
-
-   > **Note**: The volume mounts ensure your data and logs are preserved even if the container is removed or updated.
-   The database is stored in the `data` directory, and logs are stored in the `logs` directory.
-
-3. **Access the Web UI**
-
-   Once started, access the Web UI at [http://localhost:8000](http://localhost:8000) to complete the setup.
-
-### Option 2: Docker Compose (Recommended)
-
-#### Prerequisites
-
-- Docker and Docker Compose installed on your system
-- Telegram bot token (for Telegram notifications)
-
-#### Setup with Docker Compose
-
-1. **Create a docker-compose.yml file**
-
-   ```yaml
-   version: '3.8'
-
-   services:
-     vinted-notifications:
-       image: fuyucch1/vinted-notifications:latest
-       pull_policy: always
-       ports:
-         - "8000:8000"
-         - "8080:8080"
-       volumes:
-         - VN_data:/app/data
-         - VN_logs:/app/logs
-       restart: unless-stopped
-       read_only: true
-       tmpfs:
-         - /tmp
-
-   volumes:
-     VN_data:
-     VN_logs:
-   ```
-
-   > **Note**: This configuration uses named volumes (`VN_data` and `VN_logs`) which are managed by Docker. This ensures
-   your data and logs are preserved even if the container is removed or updated.
-
-2. **Start the container**
-
-   ```bash
-   docker-compose up -d
-   ```
-
-3. **Access the Web UI**
-
-   Once started, access the Web UI at [http://localhost:8000](http://localhost:8000) to complete the setup.
-
-### Option 3: Self-Build
-
-#### Prerequisites
-
-- Python 3.11 or higher
-- Telegram bot token (for Telegram notifications)
-
-#### Setup
-
-1. **Clone the repository or download the latest release**
-
-   ```bash
-   git clone https://github.com/Fuyucch1/Vinted-Notifications.git
-   cd Vinted-Notifications
-   ```
-
-   Alternatively, download the [latest release](https://github.com/Fuyucch1/Vinted-Notifications/releases/latest) and
-   extract it.
-
-2. **Install dependencies**
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. **Initial Configuration**
-
-   The application can be configured through the Web UI after starting. However, you can also change the Web UI port in
-   the
-   `configuration_values.py` file directly.
-
-4. **Run the application**
-
-   ```bash
-   python vinted_notifications.py
-   ```
-
-   Once started, access the Web UI at [http://localhost:8000](http://localhost:8000) to complete the setup.
-
-## 🚀 Usage
+## Usage
 
 ### Web UI
 
-The Web UI is the easiest way to manage the application. Access it at [http://localhost:8000](http://localhost:8000)
-after starting the application.
+| Page | Purpose |
+| --- | --- |
+| Dashboard | Status, statistics, recent items, start/stop ntfy and RSS |
+| Queries | Add, rename, edit and remove Vinted search URLs |
+| Items | Browse the items found, filtered by query |
+| Allowlist | Restrict notifications to sellers from given countries (ISO 3166 codes, e.g. `FR`) |
+| Configuration | ntfy, RSS, refresh delay, banned words, proxies, message template |
+| Logs | Application logs |
 
-Features available in the Web UI:
+### Queries
 
-- **Dashboard**: Overview of application status and recent items
-- **Queries Management**: Add, remove, and view search queries
-- **Items Viewing**: Browse and filter items found by the application
-- **Allowlist Management**: Filter items by seller's country
-- **Configuration**: Set up Telegram bot, RSS feed, and other settings
-- **Logs**: View application logs directly from the web interface
+Paste a full Vinted search URL. Filters are kept:
 
-### Telegram Commands
-
-After configuring your Telegram bot in the Web UI, you can use the following commands:
-
-- `/add_query query` - Add a search query to monitor
-- `/remove_query query_number` - Remove a specific query
-- `/remove_query all` - Remove all queries
-- `/queries` - List all active queries
-- `/hello` - Check if the bot is working
-- `/create_allowlist` - Create a country allowlist (will slow down processing)
-- `/delete_allowlist` - Delete the country allowlist
-- `/add_country XX` - Add a country to the allowlist (ISO3166 format)
-- `/remove_country XX` - Remove a country from the allowlist
-- `/allowlist` - View the current allowlist
-
-### Query Examples
-
-Queries must be added with a whole link. It works with filters.:
-
-   ```
-   /add_query https://www.vinted.fr/catalog?search_text=nike%20shoes&price_to=50&currency=EUR&brand_id[]=53
-   ```
-
-### RSS Feed
-
-The RSS feed provides an alternative way to receive notifications. After enabling it in the Web UI, access it
-at [http://localhost:8080](http://localhost:8080).
-
-## ⚙️ Advanced Configuration
-
-### Proxy Support
-
-The application supports using proxies to avoid rate limits. Those are configured in the configuration tab of the Web
-UI.
-
-### Custom Notification Format
-
-You can customize the notification message format:
-
-```python
-MESSAGE = '''\
-🆕 Title: {title}
-💶 Price: {price}
-🛍️ Brand: {brand}
-<a href='{image}'>&#8205;</a>
-'''
+```text
+https://www.vinted.fr/catalog?search_text=nike%20shoes&price_to=50&currency=EUR&brand_ids[]=53
 ```
 
-## 🔄 Updating
+Brand pages such as `https://www.vinted.fr/brand/53-nike` also work. Only Vinted domains are accepted.
 
-### Option 1: Docker Run
+### Notification template
 
-1. Pull the latest image:
-   ```bash
-   docker pull fuyucch1/vinted-notifications:latest
-   ```
-2. Stop and remove the existing container:
-   ```bash
-   docker stop vinted-notifications
-   docker rm vinted-notifications
-   ```
-3. Run the container again with the same command as in the installation section:
-   ```bash
-   docker run -d \
-     --name vinted-notifications \
-     -p 8000:8000 \
-     -p 8080:8080 \
-     -v "$(pwd)/data:/app/data" \
-     -v "$(pwd)/logs:/app/logs" \
-     --restart unless-stopped \
-     fuyucch1/vinted-notifications:latest
-   ```
+The notification title is the item title. The body is built from the template set in **Configuration → Advanced**. Available placeholders: `{title}`, `{price}`, `{brand}`, `{size}`, `{url}`, `{image}`.
 
-   > **Important**: This update method preserves your data because of the volume mounts. Your database and logs will be
-   maintained across updates as they are stored in the mounted directories.
+```text
+💶 {price}
+🛍️ {brand}
+📏 {size}
+```
 
-### Option 2: Docker Compose
+### RSS feed
 
-1. Pull the latest image:
-   ```bash
-   docker pull fuyucch1/vinted-notifications:latest
-   ```
-2. Restart your container:
-   ```bash
-   docker-compose down
-   docker-compose up -d
-   ```
+Enable it in the web UI, then subscribe to <http://localhost:8080>. It keeps the last *Maximum Items* notifications in memory.
 
-   > **Important**: This update method preserves your data because of the named volumes (`VN_data` and `VN_logs`). Your
-   database and logs will be maintained across updates as they are stored in these Docker-managed volumes.
+### Proxies
 
-### Option 3: Self-Build
+Configure them in **Configuration → Proxy Settings**:
 
-1. Download the latest [release](https://github.com/Fuyucch1/Vinted-Notifications/releases/latest)
-2. Back up your `vinted_notifications.db` file
-3. Replace all files with the new ones
-4. Restart the application
+- Separate several proxies with `;`.
+- Supported formats: `host:port`, `http://user:pass@host:port`, `socks5://host:port`.
+- You can also give an http(s) link to a list with one proxy per line.
 
-## 🤝 Contributing
+---
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+## Upgrading from 1.x
 
-## 📜 License
+Version 2.0 uses PostgreSQL. Import your old SQLite database once:
 
-This project is licensed under the [GNU AFFERO GENERAL PUBLIC LICENSE](LICENSE).
+```bash
+docker compose up -d --build
+docker compose cp ./data/vinted_notifications.db vinted-notifications:/tmp/old.db
+docker compose exec vinted-notifications python -m scripts.import_sqlite /tmp/old.db
+```
 
-## 🙏 Acknowledgements
+The import copies queries, items, the allowlist and general settings. Then configure ntfy in the web UI. The Telegram settings and the old HTML message template are not imported.
 
-- Thanks to [@herissondev](https://github.com/herissondev) for maintaining pyVinted, a core dependency of this project.
+## Updating
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+Database migrations run automatically at startup.
+
+## Documentation
+
+- [DESIGN.md](DESIGN.md): architecture, processes, data model.
+- [SECURITY.md](SECURITY.md): security model, deployment hardening, reporting vulnerabilities.
+- [CONTRIBUTING.md](CONTRIBUTING.md): development setup and tests.
+- [AUDIT.md](AUDIT.md): security, bug and obsolescence audit, with the status of each finding.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE).
+
+## Acknowledgements
+
+- Fork of [Fuyucch1/Vinted-Notifications](https://github.com/Fuyucch1/Vinted-Notifications).
+- Thanks to [herissondev](https://github.com/herissondev) for pyVinted, which `pyVintedVN` is derived from.
