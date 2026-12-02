@@ -17,8 +17,8 @@ class FakeSession:
         self.outcomes = list(outcomes)
         self.calls = []
 
-    def post(self, url, json, headers, timeout):
-        self.calls.append((url, json, headers))
+    def post(self, url, json, headers, timeout, **kwargs):
+        self.calls.append((url, json, headers, kwargs))
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
@@ -52,7 +52,7 @@ def test_build_payload():
 def test_send_uses_bearer_token_and_server_root():
     session = FakeSession([FakeResponse(200)])
     ntfy.send(session, "https://ntfy.example/", "tk_abc", {"topic": "t"})
-    url, _, headers = session.calls[0]
+    url, _, headers, _ = session.calls[0]
     assert url == "https://ntfy.example/"
     assert headers == {"Authorization": "Bearer tk_abc"}
 
@@ -134,7 +134,93 @@ def test_ntfy_process_requeues_interrupted_message(monkeypatch):
         stop.set()
         raise ntfy.NtfyInterrupted()
 
-    monkeypatch.setattr(ntfy, "load_config", dict)
+    monkeypatch.setattr(ntfy, "load_config", lambda user_id: {"enabled": True})
     monkeypatch.setattr(ntfy, "send_notification", fake_send)
     ntfy.ntfy_process(q, stop)
     assert q.get_nowait() == {"title": "x"}
+
+
+def test_ntfy_process_uses_each_accounts_settings(monkeypatch):
+    import queue
+    import threading
+
+    stop = threading.Event()
+    q = queue.Queue()
+    for user_id in (1, 2, 1):
+        q.put({"title": f"for {user_id}", "user_id": user_id})
+    configs = {1: {"enabled": True, "topic": "one"}, 2: {"enabled": False}}
+    loaded, sent = [], []
+
+    def fake_load(user_id):
+        loaded.append(user_id)
+        return configs[user_id]
+
+    def fake_send(notification, config, session, stop_event):
+        sent.append((notification["title"], config["topic"]))
+        if len(sent) == 2:
+            stop.set()
+
+    monkeypatch.setattr(ntfy, "load_config", fake_load)
+    monkeypatch.setattr(ntfy, "send_notification", fake_send)
+    ntfy.ntfy_process(q, stop)
+    assert sent == [
+        ("for 1", "one"),
+        ("for 1", "one"),
+    ]  # account 2 turned notifications off
+    assert loaded == [1, 2]  # settings cached per account
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8000",
+        "http://localhost",
+        "http://db:5432",
+        "http://169.254.169.254/latest",
+        "http://10.0.0.5",
+        "http://[::1]/",
+    ],
+)
+def test_private_ntfy_servers_are_refused_for_regular_accounts(url, monkeypatch):
+    def fake_resolve(host, *a, **k):
+        addresses = {"localhost": "127.0.0.1", "db": "172.18.0.2"}
+        address = addresses.get(host, host.strip("[]"))
+        return [(None, None, None, None, (address, 0))]
+
+    monkeypatch.setattr(ntfy.socket, "getaddrinfo", fake_resolve)
+    assert "private" in ntfy.check_destination(url, allow_private=False)
+    assert ntfy.check_destination(url, allow_private=True) is None
+
+
+def test_public_ntfy_server_is_allowed(monkeypatch):
+    monkeypatch.setattr(
+        ntfy.socket,
+        "getaddrinfo",
+        lambda host, *a, **k: [(None, None, None, None, ("159.203.148.75", 0))],
+    )
+    assert ntfy.check_destination("https://ntfy.sh", allow_private=False) is None
+
+
+def test_send_notification_checks_the_destination(monkeypatch):
+    monkeypatch.setattr(
+        ntfy.socket,
+        "getaddrinfo",
+        lambda host, *a, **k: [(None, None, None, None, ("192.168.1.10", 0))],
+    )
+    config = {
+        "server_url": "http://ntfy.lan",
+        "topic": "t",
+        "token": "",
+        "priority": 3,
+        "allow_private": False,
+    }
+    with pytest.raises(ntfy.NtfyError, match="private"):
+        ntfy.send_notification({"title": "x"}, config, session=object())
+
+
+def test_rejected_message_does_not_echo_the_response_body():
+    session = FakeSession([FakeResponse(400, text="internal secret page")])
+    with pytest.raises(ntfy.NtfyError) as error:
+        ntfy.send(session, "https://ntfy.example", "", {"topic": "t"})
+    assert "internal secret page" not in str(error.value)
+    assert session.calls[0][3]["allow_redirects"] is False

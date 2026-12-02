@@ -39,13 +39,20 @@ docker compose up -d --build
 
 Then:
 
-1. Open <http://localhost:8000> and log in with `WEB_UI_USERNAME` / `WEB_UI_PASSWORD` from `.env`.
-2. Go to **Configuration → ntfy Notifications**.
+1. Open <http://localhost:8000> and log in with `WEB_UI_USERNAME` / `WEB_UI_PASSWORD` from `.env`. On first start they become the **admin account**; afterwards, change the password in **My settings** (the variables are not read again).
+2. Go to **My settings → Notifications (ntfy)**.
    - A random topic is pre-filled. Keep it, or set your own server, topic and access token.
    - Click **Send test notification** to check the setup.
 3. In the [ntfy app](https://ntfy.sh/docs/subscribe/phone/) (Android, iOS or web), subscribe to the same server and topic.
-4. Start **ntfy Notifications** from the dashboard, and enable **Auto Start** so it starts with the app.
+4. As admin, start the **ntfy sender** in **System** (and tick "Start the ntfy sender automatically").
 5. Create a search in **Queries**: keywords, brands, price, condition.
+6. Optional: create accounts for other people in **Users**.
+
+### Accounts
+
+Each account has its own searches, items, allowlist, banwords, message template, ntfy topic and **eBay keys**. Accounts never see each other's data. There is no public sign-up: admins create accounts in **Users** (and can reset passwords, grant admin rights or delete an account with all its data). Admins also manage the system settings (refresh delay, proxies, user agents), the ntfy sender and the logs.
+
+Forgot the admin password? `docker compose exec deal-watcher python -m scripts.reset_password admin`.
 
 The web UI is published on `127.0.0.1` only. For remote access, read [SECURITY.md](SECURITY.md).
 
@@ -54,9 +61,10 @@ The web UI is published on `127.0.0.1` only. For remote access, read [SECURITY.m
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgresql://vinted:vinted@localhost:5432/vinted` | PostgreSQL connection string (set by Compose) |
-| `WEB_UI_USERNAME` | `admin` | Web UI login |
-| `WEB_UI_PASSWORD` | random, printed at startup | Web UI password. **Set it.** |
-| `FLASK_SECRET_KEY` | random per start | Keeps web sessions valid across restarts |
+| `WEB_UI_USERNAME` | `admin` | Username of the first admin account (first start only) |
+| `WEB_UI_PASSWORD` | random, printed at startup | Password of the first admin account (first start only). **Set it.** |
+| `FLASK_SECRET_KEY` | random per start | Signs login sessions. **Set it**, or everyone is logged out at each restart |
+| `SESSION_COOKIE_SECURE` | `false` | Set `true` when the UI is served over HTTPS |
 | `BIND_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | Address of the web UI server |
 | `WEB_UI_PORT` | `8000` | Web UI port inside the container |
 | `WEB_UI_HOST_PORT` | `8000` | Host port of the web UI (Compose). Change it if 8000 is taken. |
@@ -85,12 +93,14 @@ The schema is created automatically on first start (`migrations/`).
 
 | Page | Purpose |
 | --- | --- |
-| Dashboard | Status, statistics, recent items, start/stop ntfy |
+| Dashboard | Your statistics, recent items, turn your notifications on or off |
 | Queries | Create, edit and remove searches (keywords, country, brands, price, condition) |
 | Items | Browse the items found, filtered by query |
 | Allowlist | Restrict notifications to sellers from given countries (ISO 3166 codes, e.g. `FR`) |
-| Configuration | ntfy, refresh delay, banned words, proxies, message template |
-| Logs | Application logs |
+| My settings | Your ntfy topic, eBay keys, banwords, message template and password |
+| Users (admin) | Create, delete and manage accounts |
+| System (admin) | Refresh delay, items per query, proxies, user agents, ntfy sender |
+| Logs (admin) | Application logs |
 
 ### Searches
 
@@ -124,7 +134,7 @@ The notification title is the item title. The body is built from the template se
 eBay searches use the official [Browse API](https://developer.ebay.com/api-docs/buy/browse/overview.html), which is free:
 
 1. Create an account on [developer.ebay.com](https://developer.ebay.com) and create an application (keyset).
-2. Copy the **Production** Client ID (App ID) and Client Secret (Cert ID) to **Configuration → eBay**, save, then click **Test eBay connection**.
+2. Copy the **Production** Client ID (App ID) and Client Secret (Cert ID) to **My settings → eBay**, save, then click **Test eBay connection**. Each account uses its own keys and quota.
 3. Tick **eBay** on your searches.
 
 The default quota is 5,000 calls a day. Each eBay search runs at most every **Search interval per query** seconds (300 s by default, about 17 eBay searches). The secret is never shown again in the web UI.

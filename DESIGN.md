@@ -39,7 +39,7 @@ A source can declare `min_interval_parameter` (eBay: `ebay_min_interval`, defaul
                                                                                 └────────────────┘
  ┌──────────────────┐                               ┌────────────────────┐
  │ web UI :8000     │── writes parameters ─────────►│ PostgreSQL         │◄── every process (own pool)
- │ waitress + Basic │                               └────────────────────┘
+ │ waitress + login │                               └────────────────────┘
  └──────────────────┘
         ▲
         └── the main process (Supervisor) runs every 5 s: it restarts dead core processes and starts or
@@ -103,14 +103,30 @@ Notable parameters:
 - `proxy_list`, `proxy_list_link`, `check_proxies`
 - `message_template`, `user_agents` (JSON array), `default_headers` (JSON object), `github_url`
 
-Deployment settings are environment variables: `DATABASE_URL`, `WEB_UI_USERNAME`, `WEB_UI_PASSWORD`, `FLASK_SECRET_KEY`, `BIND_HOST`, `WEB_UI_PORT`, `DB_POOL_MAX_SIZE`.
+Deployment settings are environment variables: `DATABASE_URL`, `WEB_UI_USERNAME` / `WEB_UI_PASSWORD` (first admin, first start only), `FLASK_SECRET_KEY`, `SESSION_COOKIE_SECURE`, `BIND_HOST`, `WEB_UI_PORT`, `DB_POOL_MAX_SIZE`.
+
+## Accounts
+
+| Table | Columns | Notes |
+| --- | --- | --- |
+| `users` | `id`, `username` (unique, case-insensitive), `password_hash` (werkzeug scrypt), `is_admin`, `created_at` | No public sign-up; admins create accounts |
+| `user_settings` | `user_id` FK ON DELETE CASCADE, `key`, `value`; PK (`user_id`, `key`) | Personal settings: `notifications_enabled`, `ntfy_*`, `banwords`, `message_template`, `ebay_client_id`, `ebay_client_secret`, `ebay_min_interval` (defaults in `db.USER_SETTING_DEFAULTS`) |
+
+`queries`, `items` and `allowlist` carry a `user_id` (ON DELETE CASCADE): deleting an account deletes its data. Searches are unique per account, and items per account and source, so two accounts watching the same listing each get it. The `parameters` table keeps the system settings only.
+
+- **Scraper**: runs every account's searches (`db.get_scrape_queries`), with the owner's settings (eBay keys, interval). eBay tokens are cached per keyset.
+- **Filters and storage** (`core.clear_item_queue`): the owner's banwords, allowlist and template; notifications carry `user_id`.
+- **ntfy process**: sends each notification with its owner's ntfy settings (cached 10 s), and skips accounts with notifications off. The process itself (`ntfy_process_running`) is controlled by admins.
+- **Upgrade** (migration 010): existing data and personal settings go to an admin account without password; on start, `bootstrap_admin_account()` gives it `WEB_UI_USERNAME` / `WEB_UI_PASSWORD`. A fresh database gets the same admin.
 
 ## Web UI security
 
-- HTTP Basic auth on every route except `/healthz` and static files.
-- Per-session CSRF token on every POST.
+- Login form and a signed session cookie (`HttpOnly`, `SameSite=Strict`, 30 days, `Secure` with `SESSION_COOKIE_SECURE`). The session stores the user id and a fingerprint of the password hash: changing a password or deleting the account ends its sessions. The session is renewed on login.
+- Failed logins are throttled: 5 failures per username or client address in 5 minutes block further attempts for that window.
+- Every data access in the web UI is scoped by `g.user.id`; admin-only endpoints are listed in `ADMIN_ENDPOINTS`.
+- Per-session CSRF token on every POST, including login.
 - Strict CSP: Bootstrap is vendored locally, so there are no third-party origins.
-- The ntfy token is write-only.
+- The ntfy token and eBay secret are write-only.
 - All settings are validated before they are saved.
 
 See [SECURITY.md](SECURITY.md).

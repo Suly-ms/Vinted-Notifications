@@ -33,6 +33,7 @@ services:
       WEB_UI_USERNAME: ${WEB_UI_USERNAME:-admin}
       WEB_UI_PASSWORD: ${WEB_UI_PASSWORD:?Set WEB_UI_PASSWORD in .env}
       FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:-}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
     ports:
       # Loopback only. Use a reverse proxy, SSH tunnel or VPN for remote access.
       # Host port configurable in .env (WEB_UI_HOST_PORT) if 8000 is taken.

@@ -5,7 +5,7 @@ Humans should read [README.md](README.md), [DESIGN.md](DESIGN.md) and [CONTRIBUT
 
 ## Project in one paragraph
 
-Deal Watcher (formerly Vinted-Notifications) polls second-hand marketplaces (sources: Vinted's unofficial catalog API and eBay's official Browse API) for user-defined searches and pushes new listings to ntfy. It is a Python 3.12+ app made of several `multiprocessing` processes (start method `spawn`) that share a PostgreSQL database. A Flask web UI, served by waitress on port 8000 behind HTTP Basic auth, is the control panel. See [DESIGN.md](DESIGN.md) for the architecture.
+Deal Watcher (formerly Vinted-Notifications) polls second-hand marketplaces (sources: Vinted's unofficial catalog API and eBay's official Browse API) for user-defined searches and pushes new listings to ntfy. It is a Python 3.12+ app made of several `multiprocessing` processes (start method `spawn`) that share a PostgreSQL database. A Flask web UI, served by waitress on port 8000 behind a login (multi-account, admins create accounts), is the control panel. See [DESIGN.md](DESIGN.md) for the architecture.
 
 ## Layout
 
@@ -14,6 +14,7 @@ Deal Watcher (formerly Vinted-Notifications) polls second-hand marketplaces (sou
 | `deal_watcher.py` | Entry point. Runs migrations, starts the processes, and supervises them every 5 s. |
 | `search_builder.py` | Search form ⇄ stored search (Vinted-style catalog URL + sources + source options) and query summaries. |
 | `sources/` | Marketplace sources: `base.py` (interface and listing attributes), `vinted.py`, `ebay.py`, registry in `__init__.py`. |
+| `accounts.py` | Password hashing, username/password rules, login throttling. |
 | `core.py` | Business logic: query normalisation and validation, item filtering, notification payloads, allowlist, banwords, version check. |
 | `db.py` | All PostgreSQL access (psycopg 3, one pool per process) and the migration runner. |
 | `migrations/NNN_*.sql` | Schema migrations, applied in numeric order, recorded in `schema_migrations`. |
@@ -21,7 +22,8 @@ Deal Watcher (formerly Vinted-Notifications) polls second-hand marketplaces (sou
 | `proxies.py` | Proxy list loading, checking and rotation. |
 | `ntfy_plugin/ntfy.py` | ntfy sender (JSON publish, retries). |
 | `web_ui_plugin/` | Flask app, Jinja templates, and Bootstrap vendored in `static/vendor/`. |
-| `scripts/import_sqlite.py` | One-shot import from a 1.x SQLite database. |
+| `scripts/import_sqlite.py` | One-shot import from a 1.x SQLite database (into the first admin account). |
+| `scripts/reset_password.py` | Set an account password from the command line. |
 | `tests/` | pytest suite. `test_db.py` needs `TEST_DATABASE_URL`. |
 | `version.py` | `__version__`. |
 
@@ -71,9 +73,10 @@ Recommended VS Code extensions are listed in `.vscode/extensions.json`.
    - Never render secrets (the ntfy token) back into pages.
 9. **Notifications** are dicts built by `core.build_notification`: `title`, `message`, `url`, `photo_url`, `price`, `total`, `brand`, `source`, `source_label`. Plugins consume this shape. Do not parse the formatted message.
 10. **Users never paste marketplace URLs.** Searches are built with `search_builder`; new filters belong there. **Query URLs must still pass `core.normalize_query`** (Vinted hosts only). The Vinted source sends cookies to the query host.
-11. **Listing ids are unique per source only.** Always pass `source` to the `db` item and `seen_items` helpers. Links coming from a source must be validated (https, the source's own domains) before storing them.
-12. **Formatting:** `black` and `ruff` (config in `pyproject.toml`). CI runs pytest on 3.12–3.14.
-13. **Do not touch `LICENSE`** (AGPL-3.0).
+11. **Everything personal belongs to an account.** In the web UI, always pass `g.user.id` to `db`/`core` (queries, items, allowlist, user settings); never call an unscoped `db` function from a route. Personal settings live in `user_settings` (`db.get_user_settings`); system settings in `parameters`, admin-only. New admin endpoints go in `web_ui.ADMIN_ENDPOINTS`.
+12. **Listing ids are unique per account and source.** Always pass `source` to the `db` item and `seen_items` helpers. Links coming from a source must be validated (https, the source's own domains) before storing them.
+13. **Formatting:** `black` and `ruff` (config in `pyproject.toml`). CI runs pytest on 3.12–3.14.
+14. **Do not touch `LICENSE`** (AGPL-3.0).
 
 ## Adding a source
 

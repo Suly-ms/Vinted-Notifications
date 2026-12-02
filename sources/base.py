@@ -34,12 +34,15 @@ class Source:
     name = ""
     #: Human name shown in the web UI and notifications.
     label = ""
-    #: ``parameters`` key holding the minimum number of seconds between two searches of the same query on this
-    #: source (API quotas), or None to search every cycle.
-    min_interval_parameter = None
+    #: Personal setting (``user_settings``) holding the minimum number of seconds between two searches of the same
+    #: query on this source (API quotas), or None to search every cycle.
+    min_interval_setting = None
 
-    def setup_error(self):
-        """Return why this source cannot run right now (e.g. missing credentials), or None if it can."""
+    def setup_error(self, settings):
+        """Return why this source cannot run for an account (e.g. missing credentials), or None if it can.
+
+        ``settings`` is the account's personal settings (``db.get_user_settings``).
+        """
 
     def begin_cycle(self, refresh_delay):
         """Called once per scrape cycle, before any search. ``refresh_delay`` is in seconds."""
@@ -60,6 +63,9 @@ class Source:
         """Short label of where the search runs, e.g. ``vinted.fr``."""
         return self.label
 
-    def search(self, query_url, fields, options, limit):
-        """Return up to ``limit`` listings, newest first. Raise on failure (the caller logs it)."""
+    def search(self, query_url, fields, options, limit, settings):
+        """Return up to ``limit`` listings, newest first, using the account's ``settings`` (credentials).
+
+        Raise on failure (the caller logs it).
+        """
         raise NotImplementedError

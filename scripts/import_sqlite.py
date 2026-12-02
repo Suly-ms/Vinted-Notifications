@@ -9,7 +9,7 @@ With Docker Compose, copy the old file into the container first:
     docker compose cp ./data/vinted_notifications.db deal-watcher:/tmp/old.db
     docker compose exec deal-watcher python -m scripts.import_sqlite /tmp/old.db
 
-Imports queries, items, the allowlist and the settings that still exist in 2.x. Telegram settings and the old
+Imports queries, items, the allowlist and the settings that still exist in 2.x, into the first admin account. Telegram settings and the old
 HTML message template are not imported. Safe to re-run: existing rows are kept.
 """
 
@@ -20,10 +20,10 @@ import sys
 import core
 import db
 
+# System settings (parameters) and the admin's personal settings (user_settings).
 IMPORTED_PARAMETERS = (
     "items_per_query",
     "query_refresh_delay",
-    "banwords",
     "proxy_list",
     "proxy_list_link",
     "check_proxies",
@@ -40,6 +40,11 @@ def main(argv=None):
     source = sqlite3.connect(f"file:{args.sqlite_path}?mode=ro", uri=True)
     db.wait_for_db()
     db.run_migrations()
+    admin_id = db.first_admin_id()
+    if admin_id is None:
+        sys.exit(
+            "Start the app once first: it creates the admin account the data is imported into."
+        )
 
     query_ids = {}
     skipped_queries = 0
@@ -52,8 +57,10 @@ def main(argv=None):
             skipped_queries += 1
             print(f"Skipping invalid query {old_id}: {query}", file=sys.stderr)
             continue
-        db.add_query_to_db(normalized, query_name)
-        new_id = next(q[0] for q in db.get_queries() if q[1] == normalized)
+        db.add_query_to_db(normalized, query_name, user_id=admin_id)
+        new_id = next(
+            q[0] for q in db.get_queries(user_id=admin_id) if q[1] == normalized
+        )
         if last_item:
             db.update_last_timestamp(new_id, int(last_item))
         query_ids[old_id] = new_id
@@ -77,11 +84,13 @@ def main(argv=None):
 
     countries = 0
     for (country,) in source.execute("SELECT country FROM allowlist"):
-        _, success = core.process_add_country(country)
+        _, success = core.process_add_country(country, admin_id)
         countries += int(success)
 
     params = dict(source.execute("SELECT key, value FROM parameters").fetchall())
     db.set_parameters({k: params[k] for k in IMPORTED_PARAMETERS if params.get(k)})
+    if params.get("banwords"):
+        db.set_user_settings(admin_id, {"banwords": params["banwords"]})
 
     print(
         f"Imported {len(query_ids)} queries ({skipped_queries} skipped), "

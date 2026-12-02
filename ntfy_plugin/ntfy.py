@@ -4,7 +4,9 @@ Messages are published as JSON to the server root, so titles with emoji or non-L
 encoding. Each notification is retried with exponential backoff on network errors, HTTP 429 and 5xx.
 """
 
+import ipaddress
 import queue as queue_module
+import socket
 import time
 from urllib.parse import urlparse
 
@@ -44,6 +46,32 @@ def validate_server_url(url):
         return "The ntfy server URL must start with http:// or https://."
     if parsed.query or parsed.fragment:
         return "The ntfy server URL must not contain a query string or fragment."
+    return None
+
+
+def check_destination(url, allow_private):
+    """Return an error if ``url``'s host resolves to a non-public address and ``allow_private`` is False.
+
+    Accounts choose their own ntfy server: without this check, a regular account could make the server send
+    requests to internal services (the database, cloud metadata endpoints, the LAN). Admins may use a server on
+    the local network. Checked again before every send, so a DNS change after saving is caught too.
+    """
+    if allow_private:
+        return None
+    host = urlparse(url or "").hostname
+    if not host:
+        return "Invalid ntfy server URL."
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return f"Cannot resolve the ntfy server {host!r}."
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0].split("%")[0])
+        if not address.is_global:
+            return (
+                "This ntfy server is on a private or local network: only admins may use one. "
+                "Use a public server such as https://ntfy.sh."
+            )
     return None
 
 
@@ -96,6 +124,8 @@ def send(session, server_url, token, payload, stop_event=None):
                 json=payload,
                 headers=headers,
                 timeout=REQUEST_TIMEOUT,
+                # A redirect could lead to an address check_destination() would refuse.
+                allow_redirects=False,
             )
         except requests.RequestException as e:
             reason = e.__class__.__name__
@@ -103,8 +133,9 @@ def send(session, server_url, token, payload, stop_event=None):
             if response.ok:
                 return
             if response.status_code != 429 and response.status_code < 500:
+                # The response body is not echoed: the server URL is user-chosen.
                 raise NtfyError(
-                    f"ntfy rejected the message (HTTP {response.status_code}): {response.text[:200]}"
+                    f"ntfy rejected the message (HTTP {response.status_code})."
                 )
             reason = f"HTTP {response.status_code}"
             retry_after = response.headers.get("Retry-After", "")
@@ -121,24 +152,32 @@ def send(session, server_url, token, payload, stop_event=None):
     raise NtfyError(f"ntfy unreachable after {MAX_ATTEMPTS} attempts")
 
 
-def load_config():
-    params = db.get_all_parameters()
+def load_config(user_id):
+    """ntfy settings of one account."""
+    settings = db.get_user_settings(user_id)
+    user = db.get_user(user_id)
     try:
-        priority = min(5, max(1, int(params.get("ntfy_priority") or 3)))
+        priority = min(5, max(1, int(settings.get("ntfy_priority") or 3)))
     except ValueError:
         priority = 3
     return {
-        "server_url": params.get("ntfy_url") or "https://ntfy.sh",
-        "topic": params.get("ntfy_topic") or "",
-        "token": params.get("ntfy_token") or "",
+        "enabled": settings.get("notifications_enabled") == "True",
+        "server_url": settings.get("ntfy_url") or "https://ntfy.sh",
+        "topic": settings.get("ntfy_topic") or "",
+        "token": settings.get("ntfy_token") or "",
         "priority": priority,
+        "allow_private": bool(user and user[3]),
     }
 
 
 def send_notification(notification, config=None, session=None, stop_event=None):
-    """Send one notification with the current configuration. Raises NtfyError on failure."""
-    config = config or load_config()
-    error = validate_server_url(config["server_url"]) or validate_topic(config["topic"])
+    """Send one notification with its account's configuration. Raises NtfyError on failure."""
+    config = config or load_config(notification["user_id"])
+    error = (
+        validate_server_url(config["server_url"])
+        or validate_topic(config["topic"])
+        or check_destination(config["server_url"], config.get("allow_private", False))
+    )
     if error:
         raise NtfyError(error)
     send(
@@ -157,7 +196,8 @@ def ntfy_process(queue, stop_event=None):
     """
     logger.info("ntfy process started")
     session = requests.Session()
-    config, config_loaded_at = None, 0.0
+    # {user_id: (config, loaded_at)}: settings are re-read every CONFIG_TTL_SECONDS.
+    configs = {}
     try:
         while stop_event is None or not stop_event.is_set():
             try:
@@ -165,11 +205,14 @@ def ntfy_process(queue, stop_event=None):
             except queue_module.Empty:
                 continue
             try:
-                if (
-                    config is None
-                    or time.monotonic() - config_loaded_at > CONFIG_TTL_SECONDS
-                ):
-                    config, config_loaded_at = load_config(), time.monotonic()
+                user_id = notification.get("user_id")
+                cached = configs.get(user_id)
+                if cached is None or time.monotonic() - cached[1] > CONFIG_TTL_SECONDS:
+                    cached = (load_config(user_id), time.monotonic())
+                    configs[user_id] = cached
+                config = cached[0]
+                if not config["enabled"]:
+                    continue
                 send_notification(notification, config, session, stop_event)
             except NtfyInterrupted:
                 try:

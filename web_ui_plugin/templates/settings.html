@@ -1,0 +1,261 @@
+{% extends "base.html" %}
+
+{% block title %}My settings - Deal Watcher{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
+    <h1 class="h2">My settings</h1>
+</div>
+
+<form action="/update_settings" method="post">
+    <div class="row mb-4">
+        <div class="col-md-12">
+            <div class="card h-100">
+                <div class="card-header d-flex align-items-center">
+                    <i class="bi bi-bell me-2 text-info"></i>
+                    <h5 class="card-title mb-0">Notifications (ntfy)</h5>
+                </div>
+                <div class="card-body">
+                    <div class="mb-3">
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" id="notifications_enabled"
+                                   name="notifications_enabled"
+                                   {% if params.notifications_enabled == 'True' %}checked{% endif %}>
+                            <label class="form-check-label" for="notifications_enabled">Send me notifications</label>
+                        </div>
+                    </div>
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label for="ntfy_url" class="form-label">Server URL</label>
+                            <input type="url" class="form-control" id="ntfy_url" name="ntfy_url"
+                                   value="{{ params.ntfy_url }}" required>
+                            <small class="form-text text-muted">https://ntfy.sh or your self-hosted server</small>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label for="ntfy_topic" class="form-label">Topic</label>
+                            <input type="text" class="form-control" id="ntfy_topic" name="ntfy_topic"
+                                   value="{{ params.ntfy_topic }}" pattern="[A-Za-z0-9_\-]{1,64}" required>
+                            <small class="form-text text-muted">Subscribe to this topic in the ntfy app. On a public
+                                server anyone who knows the topic can read it: keep it long and random.</small>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label for="ntfy_token" class="form-label">Access Token (optional)</label>
+                            <input type="password" class="form-control" id="ntfy_token" name="ntfy_token"
+                                   autocomplete="new-password"
+                                   placeholder="{{ secret_placeholder ~ ' (unchanged)' if has_ntfy_token else 'tk_...' }}">
+                            {% if has_ntfy_token %}
+                            <div class="form-check mt-1">
+                                <input class="form-check-input" type="checkbox" id="ntfy_token_clear"
+                                       name="ntfy_token_clear">
+                                <label class="form-check-label" for="ntfy_token_clear">Remove the saved token</label>
+                            </div>
+                            {% endif %}
+                            <small class="form-text text-muted">Leave empty to keep the current token.</small>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label for="ntfy_priority" class="form-label">Priority</label>
+                            <select class="form-select" id="ntfy_priority" name="ntfy_priority">
+                                {% for value, label in [('1', 'Min'), ('2', 'Low'), ('3', 'Default'), ('4', 'High'), ('5', 'Max')] %}
+                                <option value="{{ value }}" {% if params.ntfy_priority == value %}selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                    </div>
+                    <button type="button" class="btn btn-outline-secondary btn-sm" id="ntfy-test-btn">
+                        <i class="bi bi-send me-1"></i> Send test notification (saved settings)
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="row mb-4">
+        <div class="col-md-12">
+            <div class="card h-100">
+                <div class="card-header d-flex align-items-center">
+                    <i class="bi bi-bag me-2 text-info"></i>
+                    <h5 class="card-title mb-0">eBay</h5>
+                </div>
+                <div class="card-body">
+                    <p class="small text-muted">Your searches ticked "eBay" use the official eBay Browse API with
+                        <strong>your own</strong> keys. Create a free account on developer.ebay.com, create an
+                        application and copy its <strong>Production</strong> keyset here.</p>
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label for="ebay_client_id" class="form-label">Client ID (App ID)</label>
+                            <input type="text" class="form-control" id="ebay_client_id" name="ebay_client_id"
+                                   maxlength="200" autocomplete="off" value="{{ params.ebay_client_id }}">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label for="ebay_client_secret" class="form-label">Client Secret (Cert ID)</label>
+                            <input type="password" class="form-control" id="ebay_client_secret"
+                                   name="ebay_client_secret" maxlength="200" autocomplete="new-password"
+                                   placeholder="{{ secret_placeholder ~ ' (unchanged)' if has_ebay_secret else 'PRD-...' }}">
+                            {% if has_ebay_secret %}
+                            <div class="form-check mt-1">
+                                <input class="form-check-input" type="checkbox" id="ebay_client_secret_clear"
+                                       name="ebay_client_secret_clear">
+                                <label class="form-check-label" for="ebay_client_secret_clear">Remove the saved
+                                    secret</label>
+                            </div>
+                            {% endif %}
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label for="ebay_min_interval" class="form-label">Search interval per query
+                                (seconds)</label>
+                            <input type="number" class="form-control" id="ebay_min_interval" name="ebay_min_interval"
+                                   min="60" max="86400" value="{{ params.ebay_min_interval or 300 }}">
+                            <small class="form-text text-muted">eBay allows 5,000 calls a day per keyset by default:
+                                300 s covers about 17 eBay searches.</small>
+                        </div>
+                    </div>
+                    <button type="button" class="btn btn-outline-secondary btn-sm" id="ebay-test-btn">
+                        <i class="bi bi-plug me-1"></i> Test eBay connection (saved settings)
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="row mb-4">
+        <div class="col-md-12">
+            <div class="card h-100">
+                <div class="card-header d-flex align-items-center">
+                    <i class="bi bi-funnel me-2 text-info"></i>
+                    <h5 class="card-title mb-0">Filters and message</h5>
+                </div>
+                <div class="card-body">
+                    <div class="mb-3">
+                        <label for="banwords-input" class="form-label">Banwords (all my searches)</label>
+                        <div class="input-group mb-2">
+                            <input type="text" class="form-control" id="banwords-input" placeholder="Enter a word to ban">
+                            <button class="btn btn-outline-secondary" type="button" id="add-banword-btn">Add</button>
+                        </div>
+                        <div id="banwords-container" class="d-flex flex-wrap gap-2 mb-2"></div>
+                        <input type="hidden" id="banwords" name="banwords" value="{{ params.banwords }}">
+                        <small class="form-text text-muted">Listings whose title contains one of these words are
+                            ignored.</small>
+                    </div>
+                    <div class="mb-3">
+                        <label for="message_template" class="form-label">Notification message template</label>
+                        <textarea class="form-control" id="message_template" name="message_template"
+                                  rows="5">{{ params.message_template }}</textarea>
+                        <small class="form-text text-muted">Body of each notification (the item title is the
+                            notification title). Available variables: {title}, {price}, {total} (what the max price
+                            applies to), {costs} (e.g. "+ 0.95 EUR protection, shipping extra" or "+ 4.99 EUR
+                            shipping"), {fee} (Vinted buyer protection), {shipping} (eBay), {source} (Vinted, eBay),
+                            {brand}, {size}, {url}, {image}</small>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="mb-4">
+        <button type="submit" class="btn btn-primary">Save settings</button>
+    </div>
+</form>
+
+<div class="row mb-4">
+    <div class="col-md-12">
+        <div class="card h-100">
+            <div class="card-header d-flex align-items-center">
+                <i class="bi bi-key me-2 text-info"></i>
+                <h5 class="card-title mb-0">Password</h5>
+            </div>
+            <div class="card-body">
+                <form action="/settings/password" method="post" class="row g-3 align-items-end">
+                    <div class="col-md-4">
+                        <label for="current_password" class="form-label">Current password</label>
+                        <input type="password" class="form-control" id="current_password" name="current_password"
+                               autocomplete="current-password" required>
+                    </div>
+                    <div class="col-md-3">
+                        <label for="new_password" class="form-label">New password (10+ characters)</label>
+                        <input type="password" class="form-control" id="new_password" name="new_password"
+                               minlength="10" maxlength="200" autocomplete="new-password" required>
+                    </div>
+                    <div class="col-md-3">
+                        <label for="confirm_password" class="form-label">Repeat</label>
+                        <input type="password" class="form-control" id="confirm_password" name="confirm_password"
+                               minlength="10" maxlength="200" autocomplete="new-password" required>
+                    </div>
+                    <div class="col-md-2">
+                        <button type="submit" class="btn btn-outline-primary w-100">Change</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    document.addEventListener('DOMContentLoaded', function () {
+        function postTest(button, url) {
+            button.disabled = true;
+            fetch(url, {method: 'POST'})
+                .then(response => response.json())
+                .then(data => showAlert(data.message, data.status))
+                .catch(() => showAlert('Could not reach the server.', 'error'))
+                .finally(() => { button.disabled = false; });
+        }
+
+        document.getElementById('ntfy-test-btn').addEventListener('click', function () {
+            postTest(this, '/ntfy/test');
+        });
+        document.getElementById('ebay-test-btn').addEventListener('click', function () {
+            postTest(this, '/ebay/test');
+        });
+
+        // Banwords: tags stored in a hidden input, separated by |||. Text inserted with textContent only.
+        const banwordsInput = document.getElementById('banwords-input');
+        const banwordsContainer = document.getElementById('banwords-container');
+        const banwordsHiddenInput = document.getElementById('banwords');
+
+        function updateHiddenInput() {
+            const words = Array.from(banwordsContainer.querySelectorAll('.banword-tag')).map(tag => tag.dataset.word);
+            banwordsHiddenInput.value = words.join('|||');
+        }
+
+        function createBanwordTag(word) {
+            word = word.trim();
+            if (!word) return;
+            for (const tag of banwordsContainer.querySelectorAll('.banword-tag')) {
+                if (tag.dataset.word.toLowerCase() === word.toLowerCase()) return;
+            }
+            const tag = document.createElement('span');
+            tag.className = 'badge bg-secondary me-1 mb-1 banword-tag';
+            tag.dataset.word = word;
+            tag.textContent = word + ' ';
+            const removeIcon = document.createElement('i');
+            removeIcon.className = 'bi bi-x-circle';
+            removeIcon.style.cursor = 'pointer';
+            removeIcon.addEventListener('click', function () {
+                tag.remove();
+                updateHiddenInput();
+            });
+            tag.appendChild(removeIcon);
+            banwordsContainer.appendChild(tag);
+            updateHiddenInput();
+        }
+
+        document.getElementById('add-banword-btn').addEventListener('click', function () {
+            createBanwordTag(banwordsInput.value);
+            banwordsInput.value = '';
+            banwordsInput.focus();
+        });
+        banwordsInput.addEventListener('keypress', function (e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                createBanwordTag(banwordsInput.value);
+                banwordsInput.value = '';
+            }
+        });
+        if (banwordsHiddenInput.value) {
+            banwordsHiddenInput.value.split('|||').forEach(createBanwordTag);
+        }
+    });
+</script>
+{% endblock %}

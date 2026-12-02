@@ -321,20 +321,33 @@ class Supervisor:
         self.processes.clear()
 
 
-def ensure_web_ui_password():
-    """Generate a one-off password when none is configured, and print it to stdout only (never to the log file)."""
-    if os.environ.get("WEB_UI_PASSWORD"):
+def bootstrap_admin_account():
+    """On first start, give the first admin account the WEB_UI_USERNAME / WEB_UI_PASSWORD credentials.
+
+    Later starts change nothing: passwords are managed in the web UI (and ``scripts/reset_password.py``). Without
+    WEB_UI_PASSWORD, a password is generated and printed to stdout only (never to the log file).
+    """
+    import accounts
+    import db
+
+    username = os.environ.get("WEB_UI_USERNAME", "admin")
+    password = os.environ.get("WEB_UI_PASSWORD") or ""
+    generated = not password
+    if generated:
+        password = secrets.token_urlsafe(18)
+    result = db.bootstrap_admin(username, accounts.hash_password(password))
+    if result is None:
         return
-    password = secrets.token_urlsafe(18)
-    os.environ["WEB_UI_PASSWORD"] = password
-    print(
-        "\n"
-        "WEB_UI_PASSWORD is not set. Generated a temporary password for this run:\n"
-        f"    user: {os.environ.get('WEB_UI_USERNAME', 'admin')}\n"
-        f"    password: {password}\n"
-        "Set WEB_UI_PASSWORD to choose a permanent one.\n",
-        flush=True,
-    )
+    logger.info(f"Admin account {username!r} {result}")
+    if generated:
+        print(
+            "\n"
+            "WEB_UI_PASSWORD is not set. Generated a password for the admin account:\n"
+            f"    user: {username}\n"
+            f"    password: {password}\n"
+            "Change it in My settings after logging in.\n",
+            flush=True,
+        )
 
 
 def main():
@@ -344,9 +357,9 @@ def main():
     # docker stop sends SIGTERM: turn it into a clean shutdown.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    ensure_web_ui_password()
     db.wait_for_db()
     db.run_migrations()
+    bootstrap_admin_account()
 
     # Plugins start according to their "auto start" setting.
     params = db.get_all_parameters()

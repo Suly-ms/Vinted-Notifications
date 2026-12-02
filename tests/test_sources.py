@@ -186,20 +186,16 @@ class FakeSession:
         return FakeResponse(status, {"itemSummaries": [ebay_item(), {"bad": 1}]})
 
 
-@pytest.fixture
-def ebay_source(monkeypatch):
-    params = {"ebay_client_id": "My-App-PRD-123", "ebay_client_secret": "PRD-secret"}
-    monkeypatch.setattr(ebay.db, "get_parameter", lambda key: params.get(key))
+KEYS = {"ebay_client_id": "My-App-PRD-123", "ebay_client_secret": "PRD-secret"}
+OTHER_KEYS = {"ebay_client_id": "Other-App-PRD-9", "ebay_client_secret": "PRD-other"}
+
+
+def test_ebay_search_uses_cached_token():
     source = ebay.EbaySource()
-    return source, params
-
-
-def test_ebay_search_uses_cached_token(ebay_source):
-    source, _ = ebay_source
     source._session = FakeSession(search_statuses=(200, 200))
-    listings = source.search("", _fields(), {"marketplace": "EBAY_FR"}, 50)
+    listings = source.search("", _fields(), {"marketplace": "EBAY_FR"}, 50, KEYS)
     assert [item.id for item in listings] == ["v1|1234|0"]  # malformed item skipped
-    source.search("", _fields(), {"marketplace": "EBAY_FR"}, 50)
+    source.search("", _fields(), {"marketplace": "EBAY_FR"}, 50, KEYS)
     assert len(source._session.posts) == 1  # token reused
     url, kwargs = source._session.posts[0]
     assert url == ebay.TOKEN_URL and kwargs["auth"] == ("My-App-PRD-123", "PRD-secret")
@@ -207,26 +203,40 @@ def test_ebay_search_uses_cached_token(ebay_source):
     assert source._session.gets[0][1]["headers"]["Authorization"] == "Bearer token1"
 
 
-def test_ebay_search_refreshes_expired_token(ebay_source):
-    source, _ = ebay_source
+def test_ebay_tokens_are_per_account_keys():
+    source = ebay.EbaySource()
+    source._session = FakeSession(search_statuses=(200, 200, 200))
+    source.search("", _fields(), {}, 10, KEYS)
+    source.search("", _fields(), {}, 10, OTHER_KEYS)
+    source.search("", _fields(), {}, 10, KEYS)
+    assert [kwargs["auth"][0] for _, kwargs in source._session.posts] == [
+        "My-App-PRD-123",
+        "Other-App-PRD-9",
+    ]
+    auth_headers = [kw["headers"]["Authorization"] for _, kw in source._session.gets]
+    assert auth_headers == ["Bearer token1", "Bearer token2", "Bearer token1"]
+
+
+def test_ebay_search_refreshes_expired_token():
+    source = ebay.EbaySource()
     source._session = FakeSession(search_statuses=(401, 200))
-    assert len(source.search("", _fields(), {}, 10)) == 1
+    assert len(source.search("", _fields(), {}, 10, KEYS)) == 1
     assert len(source._session.posts) == 2
 
 
-def test_ebay_quota_error(ebay_source):
-    source, _ = ebay_source
+def test_ebay_quota_error():
+    source = ebay.EbaySource()
     source._session = FakeSession(search_statuses=(429,))
     with pytest.raises(sources.SourceError):
-        source.search("", _fields(), {}, 10)
+        source.search("", _fields(), {}, 10, KEYS)
 
 
-def test_ebay_not_configured(monkeypatch):
-    monkeypatch.setattr(ebay.db, "get_parameter", lambda key: "")
+def test_ebay_not_configured():
     source = ebay.EbaySource()
-    assert "not configured" in source.setup_error()
+    assert "not configured" in source.setup_error({"ebay_client_id": "x"})
+    assert source.setup_error(KEYS) is None
     with pytest.raises(sources.SourceError):
-        source.access_token()
+        source.access_token({})
 
 
 # ---------------------------------------------------------------------------
@@ -304,65 +314,69 @@ def test_stored_query_defaults_to_vinted():
 
 
 class FakeSource(Source):
-    def __init__(self, name, error=None, interval_parameter=None):
+    def __init__(self, name, needs=None, interval_setting=None):
         self.name = self.label = name
-        self.error = error
-        self.min_interval_parameter = interval_parameter
+        self.needs = needs  # personal setting that must be set, like eBay keys
+        self.min_interval_setting = interval_setting
         self.calls = []
         self.cycles = 0
 
-    def setup_error(self):
-        return self.error
+    def setup_error(self, settings):
+        if self.needs and not settings.get(self.needs):
+            return f"{self.needs} missing"
+        return None
 
     def begin_cycle(self, refresh_delay):
         self.cycles += 1
 
-    def search(self, query_url, fields, options, limit):
-        self.calls.append((query_url, options, limit))
+    def search(self, query_url, fields, options, limit, settings):
+        self.calls.append((query_url, options, limit, settings.get("who")))
         return [f"{self.name}-listing"]
 
 
 @pytest.fixture
 def scraping(monkeypatch):
-    fast, slow, broken = (
+    fast, slow, keyed = (
         FakeSource("fast"),
-        FakeSource("slow", interval_parameter="slow_interval"),
-        FakeSource("broken", error="no keys"),
+        FakeSource("slow", interval_setting="slow_interval"),
+        FakeSource("keyed", needs="key"),
     )
-    monkeypatch.setattr(
-        sources,
-        "SOURCES",
-        {s.name: s for s in (fast, slow, broken)},
-    )
-    params = {
-        "items_per_query": "40",
-        "query_refresh_delay": "60",
-        "slow_interval": "300",
-    }
+    monkeypatch.setattr(sources, "SOURCES", {s.name: s for s in (fast, slow, keyed)})
+    params = {"items_per_query": "40", "query_refresh_delay": "60"}
     monkeypatch.setattr(core.db, "get_parameter", lambda key: params.get(key))
     monkeypatch.setattr(core.db, "prune_seen_items", lambda: 0)
+    url = "https://www.vinted.fr/catalog?search_text=a"
     monkeypatch.setattr(
         core.db,
-        "get_queries",
-        lambda: [(1, "https://www.vinted.fr/catalog?search_text=a", None, None)],
+        "get_scrape_queries",
+        lambda: [
+            (1, url, 10, ["fast", "slow", "keyed"], {"slow": {"x": "1"}}),
+            (2, url, 20, ["keyed"], {}),
+        ],
     )
-    monkeypatch.setattr(
-        core.db,
-        "get_query_sources",
-        lambda: {1: (["fast", "slow", "broken"], {"slow": {"x": "1"}})},
-    )
+    settings = {
+        10: {"who": "alice", "slow_interval": "300"},
+        20: {"who": "bob", "key": "k"},
+    }
+    monkeypatch.setattr(core.db, "get_user_settings", lambda uid: settings[uid])
     monkeypatch.setattr(core, "_last_search", {})
-    return fast, slow, broken
+    return fast, slow, keyed
 
 
-def test_process_items_runs_each_source(scraping):
-    fast, slow, broken = scraping
+def test_process_items_runs_each_source_with_the_owners_settings(scraping):
+    fast, slow, keyed = scraping
     out = queue.Queue()
     core.process_items(out)
     batches = [out.get_nowait() for _ in range(out.qsize())]
-    assert batches == [(["fast-listing"], 1, "fast"), (["slow-listing"], 1, "slow")]
-    assert fast.calls[0][2] == 40 and slow.calls[0][1] == {"x": "1"}
-    assert broken.calls == [] and broken.cycles == 0
+    assert batches == [
+        (["fast-listing"], 1, "fast"),
+        (["slow-listing"], 1, "slow"),
+        (["keyed-listing"], 2, "keyed"),  # alice has no key: skipped for her only
+    ]
+    assert fast.calls[0][2:] == (40, "alice") and slow.calls[0][1] == {"x": "1"}
+    assert keyed.calls == [
+        ("https://www.vinted.fr/catalog?search_text=a", {}, 40, "bob")
+    ]
 
     # second cycle right away: the source with a minimum interval waits
     core.process_items(out)

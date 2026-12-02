@@ -1,183 +1,54 @@
 {% extends "base.html" %}
 
-{% block title %}Configuration - Deal Watcher{% endblock %}
+{% block title %}System - Deal Watcher{% endblock %}
 
 {% block content %}
 <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
-    <h1 class="h2">Configuration</h1>
+    <h1 class="h2">System</h1>
 </div>
+<p class="text-muted small">Settings shared by every account. Personal settings (ntfy, eBay keys, banwords, message
+    template) are in each account's <a href="/settings">My settings</a>.</p>
 
 <div class="row">
     <div class="col-md-12">
-        <div class="card">
-            <div class="card-header d-flex align-items-center">
-                <i class="bi bi-gear me-2 text-info"></i>
-                <h5 class="card-title mb-0">Application Settings</h5>
+        <form action="/update_config" method="post">
+            <div class="row mb-4">
+                <div class="col-md-12">
+                    <div class="card h-100">
+                        <div class="card-header d-flex align-items-center">
+                            <i class="bi bi-gear-fill me-2 text-info"></i>
+                            <h5 class="card-title mb-0">Scraping</h5>
+                        </div>
+                        <div class="card-body">
+                            <div class="row">
+                                <div class="col-md-6 mb-3">
+                                    <label for="items_per_query" class="form-label">Items Per Query</label>
+                                    <input type="number" class="form-control" id="items_per_query"
+                                           name="items_per_query" value="{{ params.items_per_query }}">
+                                    <small class="form-text text-muted">Maximum number of items to fetch per
+                                        query</small>
+                                </div>
+                                <div class="col-md-6 mb-3">
+                                    <label for="query_refresh_delay" class="form-label">Query Refresh Delay
+                                        (seconds)</label>
+                                    <input type="number" class="form-control" id="query_refresh_delay"
+                                           name="query_refresh_delay" value="{{ params.query_refresh_delay }}">
+                                    <small class="form-text text-muted">Delay between two scrapes of every
+                                        account's searches</small>
+                                </div>
+                                <div class="col-md-12">
+                                    <div class="form-check form-switch">
+                                        <input class="form-check-input" type="checkbox" id="ntfy_enabled"
+                                               name="ntfy_enabled" {% if params.ntfy_enabled == 'True' %}checked{% endif %}>
+                                        <label class="form-check-label" for="ntfy_enabled">Start the ntfy sender
+                                            automatically</label>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
             </div>
-            <div class="card-body">
-                <form action="/update_config" method="post">
-                    <div class="row mb-4">
-                        <div class="col-md-12">
-                            <div class="card h-100">
-                                <div class="card-header d-flex align-items-center">
-                                    <i class="bi bi-gear-fill me-2 text-info"></i>
-                                    <h5 class="card-title mb-0">System Settings</h5>
-                                </div>
-                                <div class="card-body">
-                                    <div class="row">
-                                        <div class="col-md-6">
-                                            <div class="mb-3">
-                                                <label for="items_per_query" class="form-label">Items Per Query</label>
-                                                <input type="number" class="form-control" id="items_per_query"
-                                                       name="items_per_query" value="{{ params.items_per_query }}">
-                                                <small class="form-text text-muted">Maximum number of items to fetch per
-                                                    query</small>
-                                            </div>
-                                        </div>
-                                        <div class="col-md-6">
-                                            <div class="mb-3">
-                                                <label for="query_refresh_delay" class="form-label">Query Refresh Delay
-                                                    (seconds)</label>
-                                                <input type="number" class="form-control" id="query_refresh_delay"
-                                                       name="query_refresh_delay"
-                                                       value="{{ params.query_refresh_delay }}">
-                                                <small class="form-text text-muted">Delay between query refreshes in
-                                                    seconds</small>
-                                            </div>
-                                        </div>
-                                    </div>
-                                    <div class="row">
-                                        <div class="col-md-12">
-                                            <div class="mb-3">
-                                                <label for="banwords-input" class="form-label">Banwords</label>
-                                                <div class="input-group mb-2">
-                                                    <input type="text" class="form-control" id="banwords-input"
-                                                           placeholder="Enter a word to ban">
-                                                    <button class="btn btn-outline-secondary" type="button"
-                                                            id="add-banword-btn">Add
-                                                    </button>
-                                                </div>
-                                                <div id="banwords-container" class="d-flex flex-wrap gap-2 mb-2">
-                                                    <!-- Banwords will be displayed here as tags -->
-                                                </div>
-                                                <input type="hidden" id="banwords" name="banwords"
-                                                       value="{{ params.banwords }}">
-                                                <small class="form-text text-muted">Words to filter out from item
-                                                    titles. Items with these words in their titles will be
-                                                    ignored.</small>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="row mb-4">
-                        <div class="col-md-12">
-                            <div class="card h-100">
-                                <div class="card-header d-flex align-items-center">
-                                    <i class="bi bi-bell me-2 text-info"></i>
-                                    <h5 class="card-title mb-0">ntfy Notifications</h5>
-                                </div>
-                                <div class="card-body">
-                                    <div class="mb-3">
-                                        <div class="form-check form-switch">
-                                            <input class="form-check-input" type="checkbox" id="ntfy_enabled"
-                                                   name="ntfy_enabled" {% if params.ntfy_enabled == 'True' %}checked{% endif %}>
-                                            <label class="form-check-label" for="ntfy_enabled">Auto Start</label>
-                                        </div>
-                                    </div>
-                                    <div class="mb-3">
-                                        <label for="ntfy_url" class="form-label">Server URL</label>
-                                        <input type="url" class="form-control" id="ntfy_url" name="ntfy_url"
-                                               value="{{ params.ntfy_url }}" required>
-                                        <small class="form-text text-muted">https://ntfy.sh or your self-hosted server</small>
-                                    </div>
-                                    <div class="mb-3">
-                                        <label for="ntfy_topic" class="form-label">Topic</label>
-                                        <input type="text" class="form-control" id="ntfy_topic" name="ntfy_topic"
-                                               value="{{ params.ntfy_topic }}" pattern="[A-Za-z0-9_\-]{1,64}" required>
-                                        <small class="form-text text-muted">Subscribe to this topic in the ntfy app.
-                                            On a public server anyone who knows the topic can read it: keep it long and random.</small>
-                                    </div>
-                                    <div class="mb-3">
-                                        <label for="ntfy_token" class="form-label">Access Token (optional)</label>
-                                        <input type="password" class="form-control" id="ntfy_token" name="ntfy_token"
-                                               autocomplete="new-password"
-                                               placeholder="{{ secret_placeholder ~ ' (unchanged)' if has_ntfy_token else 'tk_...' }}">
-                                        {% if has_ntfy_token %}
-                                        <div class="form-check mt-1">
-                                            <input class="form-check-input" type="checkbox" id="ntfy_token_clear"
-                                                   name="ntfy_token_clear">
-                                            <label class="form-check-label" for="ntfy_token_clear">Remove the saved token</label>
-                                        </div>
-                                        {% endif %}
-                                        <small class="form-text text-muted">Leave empty to keep the current token.</small>
-                                    </div>
-                                    <div class="mb-3">
-                                        <label for="ntfy_priority" class="form-label">Priority</label>
-                                        <select class="form-select" id="ntfy_priority" name="ntfy_priority">
-                                            {% for value, label in [('1', 'Min'), ('2', 'Low'), ('3', 'Default'), ('4', 'High'), ('5', 'Max')] %}
-                                            <option value="{{ value }}" {% if params.ntfy_priority == value %}selected{% endif %}>{{ label }}</option>
-                                            {% endfor %}
-                                        </select>
-                                    </div>
-                                    <button type="button" class="btn btn-outline-secondary btn-sm" id="ntfy-test-btn">
-                                        <i class="bi bi-send me-1"></i> Send test notification (saved settings)
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="row mb-4">
-                        <div class="col-md-12">
-                            <div class="card h-100">
-                                <div class="card-header d-flex align-items-center">
-                                    <i class="bi bi-bag me-2 text-info"></i>
-                                    <h5 class="card-title mb-0">eBay</h5>
-                                </div>
-                                <div class="card-body">
-                                    <p class="small text-muted">Searches ticked "eBay" use the official eBay Browse
-                                        API. Create a free account on developer.ebay.com, create an application and copy
-                                        its <strong>Production</strong> keyset here.</p>
-                                    <div class="row">
-                                        <div class="col-md-6 mb-3">
-                                            <label for="ebay_client_id" class="form-label">Client ID (App ID)</label>
-                                            <input type="text" class="form-control" id="ebay_client_id"
-                                                   name="ebay_client_id" maxlength="200" autocomplete="off"
-                                                   value="{{ params.ebay_client_id }}">
-                                        </div>
-                                        <div class="col-md-6 mb-3">
-                                            <label for="ebay_client_secret" class="form-label">Client Secret (Cert ID)</label>
-                                            <input type="password" class="form-control" id="ebay_client_secret"
-                                                   name="ebay_client_secret" maxlength="200" autocomplete="new-password"
-                                                   placeholder="{{ secret_placeholder ~ ' (unchanged)' if has_ebay_secret else 'PRD-...' }}">
-                                            {% if has_ebay_secret %}
-                                            <div class="form-check mt-1">
-                                                <input class="form-check-input" type="checkbox"
-                                                       id="ebay_client_secret_clear" name="ebay_client_secret_clear">
-                                                <label class="form-check-label" for="ebay_client_secret_clear">Remove the
-                                                    saved secret</label>
-                                            </div>
-                                            {% endif %}
-                                        </div>
-                                        <div class="col-md-6 mb-3">
-                                            <label for="ebay_min_interval" class="form-label">Search interval per query
-                                                (seconds)</label>
-                                            <input type="number" class="form-control" id="ebay_min_interval"
-                                                   name="ebay_min_interval" min="60" max="86400"
-                                                   value="{{ params.ebay_min_interval or 300 }}">
-                                            <small class="form-text text-muted">eBay allows 5,000 calls a day by default:
-                                                300 s covers about 17 eBay searches.</small>
-                                        </div>
-                                    </div>
-                                    <button type="button" class="btn btn-outline-secondary btn-sm" id="ebay-test-btn">
-                                        <i class="bi bi-plug me-1"></i> Test eBay connection (saved settings)
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
                     <div class="row mb-4">
                         <div class="col-md-12">
                             <div class="card h-100">
@@ -237,20 +108,6 @@
                                     <div class="row">
                                         <div class="col-md-12">
                                             <div class="mb-3">
-                                                <label for="message_template" class="form-label">Notification Message
-                                                    Template</label>
-                                                <textarea class="form-control" id="message_template"
-                                                          name="message_template"
-                                                          rows="6">{{ params.message_template }}</textarea>
-                                                <small class="form-text text-muted">Body of each notification (the item title is the notification title).
-                                                    Available variables: {title}, {price}, {total} (what the max price applies to),
-                                                    {costs} (e.g. "+ 0.95 EUR protection, shipping extra" or "+ 4.99 EUR
-                                                    shipping"), {fee} (Vinted buyer protection), {shipping} (eBay), {source}
-                                                    (Vinted, eBay), {brand}, {size}, {url}, {image}</small>
-                                            </div>
-                                        </div>
-                                        <div class="col-md-12">
-                                            <div class="mb-3">
                                                 <label for="user_agents" class="form-label">User Agents</label>
                                                 <textarea class="form-control" id="user_agents" name="user_agents"
                                                           rows="5">{{ params.user_agents }}</textarea>
@@ -273,14 +130,12 @@
                             </div>
                         </div>
                     </div>
-                    <div class="row">
-                        <div class="col-md-12">
-                            <button type="submit" class="btn btn-primary">Save Configuration</button>
-                        </div>
-                    </div>
-                </form>
+            <div class="row">
+                <div class="col-md-12">
+                    <button type="submit" class="btn btn-primary">Save Configuration</button>
+                </div>
             </div>
-        </div>
+        </form>
     </div>
 </div>
 
@@ -296,7 +151,7 @@
                     <div class="col-md-6">
                         <div class="d-flex justify-content-between align-items-center mb-3">
                             <div>
-                                <h6 class="mb-0">ntfy Notifications</h6>
+                                <h6 class="mb-0">ntfy sender (all accounts)</h6>
                                 <small class="text-muted process-status" data-process="ntfy">Checking
                                     status...</small>
                             </div>
@@ -396,95 +251,6 @@
         // Initial check
         checkProcessStatus();
 
-        // ntfy test notification
-        document.getElementById('ntfy-test-btn').addEventListener('click', function () {
-            this.disabled = true;
-            fetch('/ntfy/test', {method: 'POST'})
-                .then(response => response.json())
-                .then(data => showAlert(data.message, data.status))
-                .catch(() => showAlert('Could not reach the server.', 'error'))
-                .finally(() => { this.disabled = false; });
-        });
-
-        // eBay connection test
-        document.getElementById('ebay-test-btn').addEventListener('click', function () {
-            this.disabled = true;
-            fetch('/ebay/test', {method: 'POST'})
-                .then(response => response.json())
-                .then(data => showAlert(data.message, data.status))
-                .catch(() => showAlert('Could not reach the server.', 'error'))
-                .finally(() => { this.disabled = false; });
-        });
-
-        // Banwords handling
-        const banwordsInput = document.getElementById('banwords-input');
-        const addBanwordBtn = document.getElementById('add-banword-btn');
-        const banwordsContainer = document.getElementById('banwords-container');
-        const banwordsHiddenInput = document.getElementById('banwords');
-
-        // Function to create a banword tag
-        function createBanwordTag(word) {
-            if (!word.trim()) return;
-
-            // Check if the word already exists
-            const existingTags = banwordsContainer.querySelectorAll('.banword-tag');
-            for (let tag of existingTags) {
-                if (tag.dataset.word.toLowerCase() === word.toLowerCase().trim()) {
-                    return; // Word already exists, don't add it again
-                }
-            }
-
-            const tag = document.createElement('span');
-            tag.className = 'badge bg-secondary me-1 mb-1 banword-tag';
-            tag.dataset.word = word.trim();
-            tag.textContent = word.trim() + ' ';
-            const removeIcon = document.createElement('i');
-            removeIcon.className = 'bi bi-x-circle';
-            removeIcon.style.cursor = 'pointer';
-            tag.appendChild(removeIcon);
-
-            // Add click event to remove the tag
-            tag.querySelector('i').addEventListener('click', function () {
-                tag.remove();
-                updateHiddenInput();
-            });
-
-            banwordsContainer.appendChild(tag);
-            updateHiddenInput();
-        }
-
-        // Function to update the hidden input with all banwords
-        function updateHiddenInput() {
-            const tags = banwordsContainer.querySelectorAll('.banword-tag');
-            const words = Array.from(tags).map(tag => tag.dataset.word);
-            banwordsHiddenInput.value = words.join('|||');
-        }
-
-        // Add banword when clicking the Add button
-        addBanwordBtn.addEventListener('click', function () {
-            createBanwordTag(banwordsInput.value);
-            banwordsInput.value = '';
-            banwordsInput.focus();
-        });
-
-        // Add banword when pressing Enter in the input field
-        banwordsInput.addEventListener('keypress', function (e) {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                createBanwordTag(banwordsInput.value);
-                banwordsInput.value = '';
-            }
-        });
-
-        // Initialize banwords from the hidden input
-        if (banwordsHiddenInput.value) {
-            const initialBanwords = banwordsHiddenInput.value.split('|||');
-            initialBanwords.forEach(word => {
-                if (word.trim()) {
-                    createBanwordTag(word);
-                }
-            });
-        }
     });
 </script>
 {% endblock %}

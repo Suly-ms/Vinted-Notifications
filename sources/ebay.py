@@ -1,8 +1,8 @@
 """eBay source, through the official Browse API (``item_summary/search``).
 
-Needs a free eBay developer account: the application's Client ID and Client Secret (production keyset) are set
-on the Configuration page. The app uses the client-credentials OAuth flow (application token, public data only).
-The default quota is 5,000 calls a day, hence ``ebay_min_interval`` between two searches of one query.
+Needs a free eBay developer account: each user sets their application's Client ID and Client Secret (production
+keyset) in their own settings. The app uses the client-credentials OAuth flow (application token, public data only).
+The default quota is 5,000 calls a day per keyset, hence ``ebay_min_interval`` between two searches of one query.
 """
 
 import threading
@@ -13,7 +13,6 @@ from urllib.parse import quote, urlparse
 
 import requests
 
-import db
 from logger import get_logger
 
 from .base import Source, SourceError
@@ -148,44 +147,40 @@ class EbayListing:
 class EbaySource(Source):
     name = "ebay"
     label = "eBay"
-    min_interval_parameter = "ebay_min_interval"
+    min_interval_setting = "ebay_min_interval"
 
     def __init__(self):
-        self._token = None
-        self._token_key = None
-        self._token_expires = 0.0
+        # Application tokens per keyset: {(client_id, hash(secret)): (token, expires_at)}.
+        self._tokens = {}
         self._lock = threading.Lock()
         self._session = requests.Session()
 
     # -- configuration ----------------------------------------------------
 
     @staticmethod
-    def _credentials():
+    def _credentials(settings):
+        settings = settings or {}
         return (
-            (db.get_parameter("ebay_client_id") or "").strip(),
-            (db.get_parameter("ebay_client_secret") or "").strip(),
+            (settings.get("ebay_client_id") or "").strip(),
+            (settings.get("ebay_client_secret") or "").strip(),
         )
 
-    def setup_error(self):
-        client_id, secret = self._credentials()
+    def setup_error(self, settings):
+        client_id, secret = self._credentials(settings)
         if not client_id or not secret:
-            return "eBay is not configured: set the Client ID and Client Secret in Configuration."
+            return "eBay is not configured: set your Client ID and Client Secret in My settings."
         return None
 
-    def access_token(self, force=False):
-        """Application token from the client-credentials flow, cached until shortly before it expires."""
-        client_id, secret = self._credentials()
+    def access_token(self, settings, force=False):
+        """Application token for the account's keyset, cached until shortly before it expires."""
+        client_id, secret = self._credentials(settings)
         if not client_id or not secret:
-            raise SourceError(self.setup_error())
+            raise SourceError(self.setup_error(settings))
         key = (client_id, hash(secret))
         with self._lock:
-            if (
-                not force
-                and self._token
-                and self._token_key == key
-                and time.monotonic() < self._token_expires
-            ):
-                return self._token
+            cached = self._tokens.get(key)
+            if not force and cached and time.monotonic() < cached[1]:
+                return cached[0]
             response = self._session.post(
                 TOKEN_URL,
                 auth=(client_id, secret),
@@ -198,12 +193,13 @@ class EbaySource(Source):
                 )
             response.raise_for_status()
             data = response.json()
-            self._token = data["access_token"]
-            self._token_key = key
-            self._token_expires = (
-                time.monotonic() + int(data.get("expires_in", 7200)) - 120
+            if len(self._tokens) > 1000:
+                self._tokens.clear()
+            self._tokens[key] = (
+                data["access_token"],
+                time.monotonic() + int(data.get("expires_in", 7200)) - 120,
             )
-            return self._token
+            return data["access_token"]
 
     # -- search definition -------------------------------------------------
 
@@ -278,10 +274,11 @@ class EbaySource(Source):
         }
         return params, headers
 
-    def search(self, query_url, fields, options, limit):
+    def search(self, query_url, fields, options, limit, settings=None):
         params, headers = self.build_params(fields, options, limit)
         for attempt in (1, 2):
-            headers["Authorization"] = f"Bearer {self.access_token(force=attempt == 2)}"
+            token = self.access_token(settings, force=attempt == 2)
+            headers["Authorization"] = f"Bearer {token}"
             response = self._session.get(
                 SEARCH_URL, params=params, headers=headers, timeout=REQUEST_TIMEOUT
             )

@@ -37,7 +37,7 @@ class VintedSource(Source):
     def describe(self, fields, options):
         return f"vinted.{fields['domain']}"
 
-    def search(self, query_url, fields, options, limit):
+    def search(self, query_url, fields, options, limit, settings=None):
         listings = Vinted().items.search(query_url, nbr_items=limit)
         # Only filters when the API still provides a timestamp; otherwise seen_items decides.
         return [item for item in listings if item.is_new_item(minutes=self._window)]

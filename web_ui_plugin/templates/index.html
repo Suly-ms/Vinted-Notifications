@@ -92,24 +92,25 @@
         <div class="card">
             <div class="card-header d-flex align-items-center">
                 <i class="bi bi-speedometer2 me-2 text-info"></i>
-                <h5 class="card-title mb-0">Process Status</h5>
+                <h5 class="card-title mb-0">Notifications</h5>
             </div>
             <div class="card-body">
                 <div class="row">
                     <div class="col-md-6">
                         <div class="d-flex justify-content-between align-items-center mb-3">
                             <div>
-                                <h6 class="mb-0">ntfy Notifications</h6>
-                                <small class="text-muted">{{ 'Running' if ntfy_running else 'Stopped' }}</small>
+                                <h6 class="mb-0">My notifications</h6>
+                                <small class="text-muted">{{ 'On' if notifications_on else 'Off' }}{% if not ntfy_running %}
+                                    · the ntfy sender is stopped{% if current_user.is_admin %} (start it in System){% else %} (ask an admin){% endif %}{% endif %}</small>
                             </div>
                             <div>
-                                {% if ntfy_running %}
-                                <button class="btn btn-sm btn-danger process-control" data-process="ntfy"
+                                {% if notifications_on %}
+                                <button class="btn btn-sm btn-danger process-control" data-process="notifications"
                                         data-action="stop">
                                     <i class="bi bi-stop-fill"></i> Stop
                                 </button>
                                 {% else %}
-                                <button class="btn btn-sm btn-success process-control" data-process="ntfy"
+                                <button class="btn btn-sm btn-success process-control" data-process="notifications"
                                         data-action="start">
                                     <i class="bi bi-play-fill"></i> Start
                                 </button>

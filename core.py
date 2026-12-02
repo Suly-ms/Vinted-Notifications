@@ -91,8 +91,9 @@ def process_query(
     excluded_words=None,
     search_sources=None,
     source_options=None,
+    user_id=None,
 ):
-    """Add a query. Returns (message, is_new_query)."""
+    """Add a query for ``user_id`` (default: first admin). Returns (message, is_new_query)."""
     try:
         processed_query = normalize_query(query)
     except ValueError as e:
@@ -106,19 +107,20 @@ def process_query(
         excluded_words,
         search_sources,
         source_options,
+        user_id,
     ):
         return "Query added.", True
     return "Query already exists.", False
 
 
-def process_remove_query(query_id):
-    """Remove one query by id, or every query with ``"all"``. Returns (message, success)."""
+def process_remove_query(query_id, user_id):
+    """Remove one of the account's queries by id, or all of them with ``"all"``. Returns (message, success)."""
     if query_id == "all":
-        db.remove_all_queries_from_db()
+        db.remove_all_queries_from_db(user_id)
         return "All queries removed.", True
     if not str(query_id).isdigit():
         return "Invalid query id.", False
-    if db.remove_query_from_db(int(query_id)):
+    if db.remove_query_from_db(int(query_id), user_id):
         return "Query removed.", True
     return "Query not found.", False
 
@@ -133,8 +135,9 @@ def process_update_query(
     excluded_words=None,
     search_sources=None,
     source_options=None,
+    user_id=None,
 ):
-    """Returns (message, success)."""
+    """Returns (message, success). With ``user_id``, only that account's query can be changed."""
     try:
         processed_query = normalize_query(query)
     except ValueError as e:
@@ -149,6 +152,7 @@ def process_update_query(
         excluded_words,
         search_sources,
         source_options,
+        user_id,
     )
     return message, success
 
@@ -165,23 +169,23 @@ def _normalize_country(country):
     return country
 
 
-def process_add_country(country):
+def process_add_country(country, user_id):
     """Returns (message, success)."""
     code = _normalize_country(country)
     if code is None:
         return "Invalid country code.", False
-    if code in db.get_allowlist():
+    if code in db.get_allowlist(user_id):
         return f'Country "{code}" already in allowlist.', False
-    db.add_to_allowlist(code)
+    db.add_to_allowlist(code, user_id)
     return f'Country "{code}" added.', True
 
 
-def process_remove_country(country):
+def process_remove_country(country, user_id):
     """Returns (message, success)."""
     code = _normalize_country(country)
     if code is None:
         return "Invalid country code.", False
-    db.remove_from_allowlist(code)
+    db.remove_from_allowlist(code, user_id)
     return f'Country "{code}" removed.', True
 
 
@@ -242,11 +246,11 @@ def get_user_country(profile_id):
 _last_search = {}
 
 
-def _due(source, key, now):
-    if not source.min_interval_parameter:
+def _due(source, key, now, settings):
+    if not source.min_interval_setting:
         return True
     try:
-        interval = int(db.get_parameter(source.min_interval_parameter) or 0)
+        interval = int(settings.get(source.min_interval_setting) or 0)
     except ValueError:
         interval = 0
     last = _last_search.get(key)
@@ -270,12 +274,13 @@ def process_items(queue, stop_event=None):
     except Exception as e:
         logger.error(f"Could not prune seen listings: {e!r}")
 
-    query_sources = db.get_query_sources()
-    started, unavailable = set(), {}
-    for query_id, query_url, _, _ in db.get_queries():
-        names, options = query_sources.get(query_id, (sources.DEFAULT_SOURCES, {}))
+    started, unavailable, user_settings = set(), {}, {}
+    for query_id, query_url, user_id, names, options in db.get_scrape_queries():
         fields = search_builder.parse_url(query_url)
-        for name in names:
+        if user_id not in user_settings:
+            user_settings[user_id] = db.get_user_settings(user_id)
+        settings = user_settings[user_id]
+        for name in names or sources.DEFAULT_SOURCES:
             if stop_event is not None and stop_event.is_set():
                 return
             source = sources.get(name)
@@ -284,21 +289,21 @@ def process_items(queue, stop_event=None):
                 continue
             if name not in started:
                 started.add(name)
-                error = source.setup_error()
-                if error:
-                    unavailable[name] = error
-                else:
-                    source.begin_cycle(refresh_delay)
-            if name in unavailable:
+                source.begin_cycle(refresh_delay)
+            error = source.setup_error(settings)
+            if error:
+                unavailable.setdefault((name, error), set()).add(user_id)
                 continue
             source_options = options.get(name) or source.default_options(fields)
             key = (query_id, name, query_url, repr(sorted(source_options.items())))
             now = time.monotonic()
-            if not _due(source, key, now):
+            if not _due(source, key, now, settings):
                 continue
             _last_search[key] = now
             try:
-                data = source.search(query_url, fields, source_options, items_per_query)
+                data = source.search(
+                    query_url, fields, source_options, items_per_query, settings
+                )
                 queue.put((data, query_id, name))
                 logger.info(
                     f"Scraped {len(data)} items for query {query_id} on {source.label}"
@@ -307,8 +312,10 @@ def process_items(queue, stop_event=None):
                 logger.error(
                     f"Error scraping query {query_id} on {source.label}: {e!r}"
                 )
-    for name, error in unavailable.items():
-        logger.warning(f"{sources.label(name)} skipped: {error}")
+    for (name, error), users in unavailable.items():
+        logger.warning(
+            f"{sources.label(name)} skipped for {len(users)} account(s): {error}"
+        )
 
 
 class _SafeFormatDict(dict):
@@ -430,9 +437,9 @@ def build_notification(item, template):
 class _QueryFilters:
     """Filters of one search, loaded once per scraped batch."""
 
-    def __init__(self, query_id):
-        self.banwords = db.get_parameter("banwords") or ""
-        self.allowlist = db.get_allowlist()
+    def __init__(self, query_id, user_id, settings):
+        self.banwords = settings.get("banwords") or ""
+        self.allowlist = db.get_allowlist(user_id)
         query = db.get_query(query_id)
         self.max_total = query_max_price(query[1]) if query else None
         self.seller_countries = db.get_seller_countries(query_id)
@@ -494,8 +501,12 @@ def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
     if not candidates:
         return
 
-    filters = _QueryFilters(query_id)
-    template = db.get_parameter("message_template") or ""
+    user_id = db.get_query_owner(query_id)
+    if user_id is None:  # query deleted meanwhile
+        return
+    settings = db.get_user_settings(user_id)
+    filters = _QueryFilters(query_id, user_id, settings)
+    template = settings.get("message_template") or db.DEFAULT_MESSAGE_TEMPLATE
     found_at = int(time.time())
     stored = 0
 
@@ -504,7 +515,9 @@ def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
         if str(item.id) not in candidates:
             continue
         try:
-            if db.is_item_in_db_by_id(item.id, source) or not filters.accepts(item):
+            if db.is_item_stored_for_query_owner(
+                query_id, item.id, source
+            ) or not filters.accepts(item):
                 continue
             inserted = db.add_item_to_db(
                 id=item.id,
@@ -524,7 +537,9 @@ def clear_item_queue(items_queue, new_items_queue, timeout=1.0):
             if inserted:
                 stored += 1
                 if not seeding:
-                    new_items_queue.put(build_notification(item, template))
+                    notification = build_notification(item, template)
+                    notification["user_id"] = user_id
+                    new_items_queue.put(notification)
         except Exception:
             logger.exception(f"Error processing item {getattr(item, 'id', '?')}")
 
