@@ -57,6 +57,24 @@ Project skills live in `.claude/skills/` (Claude Code loads them automatically; 
 | `debug-scraper` | Diagnose empty searches and Vinted/eBay API errors. |
 | `add-source` | Add a new marketplace source next to Vinted and eBay. |
 
+## Claude Code plugins
+
+`.claude/settings.json` lists the plugins for this project (`enabledPlugins`, Anthropic directory). Claude Code offers to install them when the folder is trusted; or run `claude plugin install <name>@anthropic-plugin-directory -s project`.
+
+| Plugin | Use it for |
+| --- | --- |
+| `pyright-lsp` | Python diagnostics and navigation. Needs `npm i -g pyright`. |
+| `typescript-lsp` | TypeScript in `frontend/`. Needs `npm i -g typescript-language-server typescript`. |
+| `security-guidance` | Security warnings while editing (XSS, injection, secrets). |
+| `playwright` | Drive a browser to check the web UI (never with a real account password). |
+| `context7` | Up-to-date docs for Flask, psycopg, Vue, Tailwind, daisyUI… |
+| `frontend-design` | UI work on the Vue front. |
+| `pr-review-toolkit` | Review agents before opening a pull request. |
+| `github` | GitHub MCP server: issues and pull requests. Needs a `GITHUB_PERSONAL_ACCESS_TOKEN` environment variable. |
+| `claude-md-management` | Keep `CLAUDE.md` / `AGENTS.md` current. |
+
+Personal choices (disabling a plugin for yourself, hooks) go in `.claude/settings.local.json`, which is not committed.
+
 Recommended VS Code extensions are listed in `.vscode/extensions.json`.
 
 ## Rules
