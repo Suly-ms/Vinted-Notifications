@@ -1,11 +1,15 @@
-"""Web control panel.
+"""Web control panel: a JSON API under ``/api/`` and the Vue single-page app that uses it.
+
+The app itself (``frontend/``, built into ``web_ui_plugin/dist``) is static: Flask serves its files and returns
+``index.html`` for every other path so that the browser router can handle it. All data goes through the API.
 
 Security model:
-- Accounts with a login form and a signed session cookie. Every route except ``/healthz``, ``/login`` and static
-  files needs a logged-in account. Changing a password invalidates that account's sessions.
+- Accounts with a login form and a signed session cookie. Every API route except ``/api/session`` and
+  ``/api/login`` needs a logged-in account. Changing a password invalidates that account's sessions.
 - Every account only sees and changes its own searches, items, allowlist and settings: all data access goes through
-  ``g.user.id``. System pages (Configuration, Users, Logs, process control) are for admins only.
-- A per-session CSRF token on every state-changing request, and a restrictive Content-Security-Policy.
+  ``g.user.id``. System routes (configuration, users, logs, the ntfy sender) are for admins only.
+- A per-session CSRF token, sent in the ``X-CSRF-Token`` header, on every state-changing request, and a
+  restrictive Content-Security-Policy (no inline scripts).
 """
 
 import json
@@ -18,18 +22,9 @@ from datetime import datetime, timedelta
 from typing import NamedTuple
 from urllib.parse import urlparse
 
-from flask import (
-    Flask,
-    abort,
-    flash,
-    g,
-    jsonify,
-    redirect,
-    render_template,
-    request,
-    session,
-    url_for,
-)
+from flask import Flask, abort, g, jsonify, request, send_from_directory, session
+from werkzeug.datastructures import MultiDict
+from werkzeug.exceptions import HTTPException
 
 import accounts
 import core
@@ -45,11 +40,10 @@ from wsgi_server import serve_until
 logger = get_logger(__name__)
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-app = Flask(
-    __name__,
-    template_folder=os.path.join(_BASE_DIR, "templates"),
-    static_folder=os.path.join(_BASE_DIR, "static"),
-)
+# Built by `npm run build` in frontend/ (the Docker image builds it).
+DIST_DIR = os.path.join(_BASE_DIR, "dist")
+
+app = Flask(__name__, static_folder=None)
 # Without FLASK_SECRET_KEY, sessions do not survive a restart (everyone logs in again).
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_bytes(32)
 app.config.update(
@@ -62,29 +56,31 @@ app.config.update(
     MAX_CONTENT_LENGTH=1024 * 1024,
 )
 
-SECRET_PLACEHOLDER = "********"
 LOG_FILE_PATH = os.path.join("logs", "vinted.log")
 LOG_PATTERN = re.compile(
     r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) - (.+?) - ([A-Z]+) - (.*)"
 )
 LOG_LEVELS = ("all", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
+# Endpoints anyone may call, logged in or not.
+PUBLIC_ENDPOINTS = {"healthz", "spa", "assets", "api_session", "api_login"}
+
 ADMIN_ENDPOINTS = {
-    "config",
-    "update_config",
-    "process_status",
-    "logs",
+    "api_config",
+    "api_update_config",
+    "api_ntfy_sender",
+    "api_set_ntfy_sender",
     "api_logs",
-    "users",
-    "add_user",
-    "delete_user",
-    "reset_user_password",
-    "set_user_admin",
+    "api_users",
+    "api_add_user",
+    "api_delete_user",
+    "api_reset_user_password",
+    "api_set_user_admin",
 }
 
 CSP = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' https: data:; "
     "font-src 'self'; "
@@ -102,7 +98,7 @@ class CurrentUser(NamedTuple):
 
 
 # ---------------------------------------------------------------------------
-# Authentication, CSRF and headers
+# Authentication, CSRF, headers and errors
 # ---------------------------------------------------------------------------
 
 
@@ -110,9 +106,6 @@ def csrf_token():
     if "csrf_token" not in session:
         session["csrf_token"] = secrets.token_urlsafe(32)
     return session["csrf_token"]
-
-
-app.jinja_env.globals["csrf_token"] = csrf_token
 
 
 def _load_user():
@@ -128,33 +121,23 @@ def _load_user():
     return CurrentUser(row[0], row[1], row[3])
 
 
-def _wants_json():
-    return request.path.startswith(("/api/", "/control/")) or request.path.endswith(
-        "/test"
-    )
-
-
 @app.before_request
 def enforce_security():
     g.user = None
-    if request.endpoint in ("healthz", "static"):
-        return None
     if request.method not in ("GET", "HEAD", "OPTIONS"):
-        sent = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
+        sent = request.headers.get("X-CSRF-Token", "")
         expected = session.get("csrf_token", "")
         if not expected or not secrets.compare_digest(sent, expected):
             logger.warning(f"Rejected request without valid CSRF token: {request.path}")
             abort(400, "Invalid or missing CSRF token. Reload the page and retry.")
-    if request.endpoint == "login":
+    if request.endpoint in PUBLIC_ENDPOINTS:
         return None
     g.user = _load_user()
     if g.user is None:
         session.pop("uid", None)
-        if _wants_json() or request.method != "GET":
-            return jsonify({"status": "error", "message": "Log in again."}), 401
-        return redirect(url_for("login", next=request.full_path.rstrip("?")))
+        return _reply("error", "Log in again.", 401)
     if request.endpoint in ADMIN_ENDPOINTS and not g.user.is_admin:
-        abort(403)
+        return _reply("error", "Only admins can do this.", 403)
     return None
 
 
@@ -164,70 +147,153 @@ def security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
-@app.route("/healthz")
+@app.errorhandler(HTTPException)
+def http_error(error):
+    """Errors are JSON, like every other API answer."""
+    return _reply("error", error.description or error.name, error.code)
+
+
+def _reply(status, message, code=200, **extra):
+    """API answer: ``status`` is success, warning or error; ``message`` is shown to the user."""
+    errors = extra.pop("errors", None)
+    body = {"status": status, "message": message, **extra}
+    if errors:
+        body["errors"] = errors
+    return jsonify(body), code
+
+
+def _invalid(errors, message=None):
+    return _reply("error", message or errors[0], 400, errors=errors)
+
+
+def _body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _as_form(data):
+    """A JSON object as the MultiDict the form validators read.
+
+    ``true`` becomes a ticked checkbox, ``false`` and ``null`` an absent one, lists repeat their key and objects
+    become JSON text (brands).
+    """
+    form = MultiDict()
+    for key, value in data.items():
+        for item in value if isinstance(value, list) else [value]:
+            if item is None or item is False:
+                continue
+            if item is True:
+                item = "on"
+            elif isinstance(item, dict):
+                item = json.dumps(item)
+            elif not isinstance(item, str):
+                item = str(item)
+            form.add(key, item)
+    return form
+
+
+def _user_json(user):
+    return {"id": user.id, "username": user.username, "is_admin": user.is_admin}
+
+
+@app.get("/healthz")
 def healthz():
     return "ok"
 
 
-def _safe_next(target):
-    """Only local paths: never redirect to another site after login."""
-    if target and target.startswith("/") and not target.startswith(("//", "/\\")):
-        return target
-    return url_for("index")
+@app.get("/api/session")
+def api_session():
+    """Who is logged in, the CSRF token for later requests, and the version banner."""
+    user = _load_user()
+    is_up_to_date, current_ver, latest_version, github_url = core.check_version()
+    return jsonify(
+        {
+            "user": _user_json(user) if user else None,
+            "csrf_token": csrf_token(),
+            "version": {
+                "current": current_ver,
+                "latest": latest_version,
+                "up_to_date": is_up_to_date,
+                "github_url": github_url,
+            },
+        }
+    )
 
 
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    if request.method == "GET":
-        if _load_user() is not None:
-            return redirect(_safe_next(request.args.get("next")))
-        return render_template("login.html", next=request.args.get("next", ""))
-
-    username = request.form.get("username", "").strip()
-    password = request.form.get("password", "")
+@app.post("/api/login")
+def api_login():
+    data = _body()
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "")
     address = request.remote_addr or "?"
     if accounts.is_throttled(username, address):
-        flash("Too many failed attempts. Wait a few minutes and retry.", "error")
-        return render_template("login.html", next=request.form.get("next", "")), 429
+        return _reply(
+            "error", "Too many failed attempts. Wait a few minutes and retry.", 429
+        )
     user = accounts.authenticate(username, password, address)
     if user is None:
         logger.warning(f"Failed login for {username[:32]!r} from {address}")
-        flash("Invalid username or password.", "error")
-        return render_template("login.html", next=request.form.get("next", "")), 401
+        return _reply("error", "Invalid username or password.", 401)
     # New session on login (no session fixation), with a fresh CSRF token.
     session.clear()
     session.permanent = True
     session["uid"] = user[0]
     session["pw"] = accounts.session_fingerprint(user[2])
     logger.info(f"User {user[1]!r} logged in")
-    return redirect(_safe_next(request.form.get("next")))
+    return _reply(
+        "success",
+        "Logged in.",
+        user=_user_json(CurrentUser(user[0], user[1], user[3])),
+        csrf_token=csrf_token(),
+    )
 
 
-@app.route("/logout", methods=["POST"])
-def logout():
+@app.post("/api/logout")
+def api_logout():
     session.clear()
-    return redirect(url_for("login"))
+    return _reply("success", "Logged out.", csrf_token=csrf_token())
 
 
 # ---------------------------------------------------------------------------
-# Template helpers
+# The single-page app
 # ---------------------------------------------------------------------------
 
 
-@app.context_processor
-def inject_globals():
-    is_up_to_date, current_ver, latest_version, github_url = core.check_version()
-    return {
-        "github_url": github_url,
-        "current_version": current_ver,
-        "latest_version": latest_version,
-        "is_up_to_date": is_up_to_date,
-        "current_year": datetime.now().year,
-        "current_user": g.get("user"),
-    }
+@app.get("/assets/<path:filename>")
+def assets(filename):
+    # Vite puts a content hash in every asset name: they never change, so they can be cached for long.
+    return send_from_directory(
+        os.path.join(DIST_DIR, "assets"), filename, max_age=365 * 24 * 3600
+    )
+
+
+@app.get("/", defaults={"path": ""})
+@app.get("/<path:path>")
+def spa(path):
+    """Files at the root of the build (favicon), else index.html: the browser router handles the path."""
+    if path.startswith("api/"):
+        abort(404)
+    if path and "/" not in path and os.path.isfile(os.path.join(DIST_DIR, path)):
+        return send_from_directory(DIST_DIR, path, max_age=24 * 3600)
+    if not os.path.isfile(os.path.join(DIST_DIR, "index.html")):
+        return (
+            "The web UI is not built. Run `npm ci && npm run build` in frontend/.",
+            503,
+            {"Content-Type": "text/plain; charset=utf-8"},
+        )
+    response = send_from_directory(DIST_DIR, "index.html", max_age=0)
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
 
 
 def _fmt_ts(timestamp):
@@ -256,15 +322,16 @@ def _format_item(row):
         stored_url = None
     if not stored_url and source == "vinted":
         stored_url = _item_url(row[5], row[0])
+    total = row[8] if len(row) > 8 else None
     return {
         "title": row[1],
-        "price": row[2],
+        "price": str(row[2]) if row[2] is not None else None,
         "currency": row[3],
         "timestamp": _fmt_ts(row[4]),
         "query": core.query_display_name(row[5], row[7]),
         "url": stored_url,
         "photo_url": row[6],
-        "total": row[8] if len(row) > 8 else None,
+        "total": str(total) if total is not None else None,
         "notified": row[9] if len(row) > 9 else True,
         "source": source,
         "source_label": sources.label(source),
@@ -282,6 +349,29 @@ def _format_items(rows):
     return [_format_item(row) for row in rows]
 
 
+def _form_model(values, name=""):
+    """The search form as the web UI edits it (see frontend/src/lib/types.ts, QueryForm)."""
+    return {
+        "sources": list(values["sources"] or []),
+        "domain": values["domain"],
+        "search_text": values["search_text"],
+        "ebay_marketplace": (values.get("source_options") or {})
+        .get("ebay", {})
+        .get("marketplace", ""),
+        "brands": [
+            {"id": brand["id"], "title": brand["title"]}
+            for brand in values["brand_items"]
+        ],
+        "price_from": values["price_from"],
+        "price_to": values["price_to"],
+        "required_words": values["required_words_text"],
+        "excluded_words": values["excluded_words_text"],
+        "status_ids": list(values["status_ids"]),
+        "seller_countries": list(values["seller_countries"]),
+        "query_name": name or "",
+    }
+
+
 def _format_queries(rows, user_id, with_builder=False):
     if with_builder:
         labels = db.get_brand_labels(user_id=user_id)
@@ -290,14 +380,12 @@ def _format_queries(rows, user_id, with_builder=False):
         excluded = db.get_excluded_words(user_id=user_id)
         query_sources = db.get_query_sources(user_id=user_id)
     formatted = []
-    for i, (query_id, query_url, last_item, query_name) in enumerate(rows):
+    for query_id, query_url, last_item, query_name in rows:
         entry = {
-            "id": i + 1,
             "query_id": query_id,
-            "query": query_url,
             "display": core.query_display_name(query_url, query_name),
             "name": query_name or "",
-            "last_found_item": _fmt_ts(last_item) if last_item else "Never",
+            "last_found_item": _fmt_ts(last_item) if last_item else None,
         }
         if with_builder:
             names, options = query_sources.get(query_id, (None, None))
@@ -309,12 +397,11 @@ def _format_queries(rows, user_id, with_builder=False):
                 names,
                 options,
             )
+            fields = search_builder.parse_url(query_url, *details)
             entry["summary"] = search_builder.describe(query_url, *details)
-            entry["form"] = search_builder.form_values(
-                search_builder.parse_url(query_url, *details)
-            )
+            entry["form"] = _form_model(search_builder.form_values(fields), query_name)
             entry["extra_filters"] = sorted(
-                {k.removesuffix("[]") for k, _ in entry["form"]["extra_params"]}
+                {k.removesuffix("[]") for k, _ in fields["extra_params"]}
             )
         formatted.append(entry)
     return formatted
@@ -329,40 +416,51 @@ def _int_arg(name, default, minimum, maximum):
 
 
 # ---------------------------------------------------------------------------
-# Pages
+# Dashboard
 # ---------------------------------------------------------------------------
 
 
-@app.route("/")
-def index():
+@app.get("/api/dashboard")
+def api_dashboard():
     user_id = g.user.id
     settings = db.get_user_settings(user_id)
     last_item = db.get_last_found_item(user_id=user_id)
-    stats = {
-        "total_items": db.get_total_items_count(user_id=user_id),
-        "total_queries": db.get_total_queries_count(user_id=user_id),
-        "items_per_day": db.get_items_per_day(user_id=user_id),
-        "last_item": _format_items([last_item])[0] if last_item else None,
-    }
-    return render_template(
-        "index.html",
-        queries=_format_queries(db.get_queries(user_id=user_id), user_id),
-        items=_format_items(db.get_items(limit=10, user_id=user_id)),
-        notifications_on=settings.get("notifications_enabled") == "True",
-        ntfy_running=db.get_parameter("ntfy_process_running") == "True",
-        stats=stats,
+    return jsonify(
+        {
+            "stats": {
+                "total_items": db.get_total_items_count(user_id=user_id),
+                "total_queries": db.get_total_queries_count(user_id=user_id),
+                "items_per_day": db.get_items_per_day(user_id=user_id),
+                "last_item": _format_item(last_item) if last_item else None,
+            },
+            "queries": _format_queries(db.get_queries(user_id=user_id), user_id),
+            "items": _format_items(db.get_items(limit=12, user_id=user_id)),
+            "notifications_on": settings.get("notifications_enabled") == "True",
+            "ntfy_running": db.get_parameter("ntfy_process_running") == "True",
+        }
     )
 
 
-def _builder_context():
+# ---------------------------------------------------------------------------
+# Searches
+# ---------------------------------------------------------------------------
+
+
+def _builder_options():
     settings = db.get_user_settings(g.user.id)
     return {
-        "domains": search_builder.DOMAINS,
-        "conditions": search_builder.CONDITIONS,
-        "seller_countries": search_builder.SELLER_COUNTRIES,
-        "default_domain": search_builder.DEFAULT_DOMAIN,
-        "domain_currency": search_builder.DOMAIN_CURRENCY,
-        "new_form": search_builder.empty_form_values(),
+        "domains": [
+            {"tld": tld, "country": country, "currency": currency}
+            for tld, country, currency in search_builder.DOMAINS
+        ],
+        "conditions": [
+            {"id": status_id, "label": label}
+            for status_id, label in search_builder.CONDITIONS
+        ],
+        "seller_countries": [
+            {"code": code, "country": country}
+            for code, country in search_builder.SELLER_COUNTRIES
+        ],
         "sources": [
             {
                 "name": name,
@@ -371,18 +469,23 @@ def _builder_context():
             }
             for name, source in sources.SOURCES.items()
         ],
-        "ebay_marketplaces": MARKETPLACES,
+        "ebay_marketplaces": [
+            {"id": marketplace, "site": site, "country": country, "currency": currency}
+            for marketplace, site, country, currency in MARKETPLACES
+        ],
+        "new_form": _form_model(search_builder.empty_form_values()),
     }
 
 
-@app.route("/queries")
-def queries():
-    return render_template(
-        "queries.html",
-        queries=_format_queries(
-            db.get_queries(user_id=g.user.id), g.user.id, with_builder=True
-        ),
-        **_builder_context(),
+@app.get("/api/queries")
+def api_queries():
+    return jsonify(
+        {
+            "queries": _format_queries(
+                db.get_queries(user_id=g.user.id), g.user.id, with_builder=True
+            ),
+            "builder": _builder_options(),
+        }
     )
 
 
@@ -393,11 +496,6 @@ def _request_scrape():
         event.set()
         return True
     return False
-
-
-def _flash_errors(errors):
-    for error in errors:
-        flash(error, "error")
 
 
 def _search_args(fields):
@@ -411,68 +509,61 @@ def _search_args(fields):
     )
 
 
-@app.route("/add_query", methods=["POST"])
-def add_query():
-    fields, errors = search_builder.parse_form(request.form)
+@app.post("/api/queries")
+def api_add_query():
+    data = _body()
+    fields, errors = search_builder.parse_form(_as_form(data))
     if errors:
-        _flash_errors(errors)
-        return redirect(url_for("queries"))
+        return _invalid(errors)
     try:
         url = search_builder.build_url(fields)
     except ValueError as e:
-        flash(str(e), "error")
-        return redirect(url_for("queries"))
+        return _invalid([str(e)])
     message, is_new_query = core.process_query(
-        url, request.form.get("query_name"), *_search_args(fields), user_id=g.user.id
+        url, data.get("query_name"), *_search_args(fields), user_id=g.user.id
     )
-    if is_new_query and _request_scrape():
+    if not is_new_query:
+        return _reply("warning", message, 409)
+    if _request_scrape():
         message += " Searching now: results appear in Items within a few seconds."
-    flash(message, "success" if is_new_query else "warning")
-    return redirect(url_for("queries"))
+    return _reply("success", message, 201)
 
 
-@app.route("/remove_query/<int:query_id>", methods=["POST"])
-def remove_query(query_id):
-    message, success = core.process_remove_query(query_id, g.user.id)
-    flash(message, "success" if success else "error")
-    return redirect(url_for("queries"))
-
-
-@app.route("/remove_query/all", methods=["POST"])
-def remove_all_queries():
-    message, success = core.process_remove_query("all", g.user.id)
-    flash(message, "success" if success else "error")
-    return redirect(url_for("queries"))
-
-
-@app.route("/update_query/<int:query_id>", methods=["POST"])
-def update_query(query_id):
+@app.put("/api/queries/<int:query_id>")
+def api_update_query(query_id):
     existing = db.get_query(query_id, user_id=g.user.id)
     if existing is None:
-        flash("Query not found.", "error")
-        return redirect(url_for("queries"))
-    fields, errors = search_builder.parse_form(request.form)
+        return _reply("error", "Query not found.", 404)
+    data = _body()
+    fields, errors = search_builder.parse_form(_as_form(data))
     if errors:
-        _flash_errors(errors)
-        return redirect(url_for("queries"))
+        return _invalid(errors)
     # Keep filters the builder cannot edit (e.g. from queries created with a pasted link).
     extra = search_builder.parse_url(existing[1])["extra_params"]
     try:
         url = search_builder.build_url(fields, extra)
     except ValueError as e:
-        flash(str(e), "error")
-        return redirect(url_for("queries"))
+        return _invalid([str(e)])
     message, success = core.process_update_query(
-        query_id,
-        url,
-        request.form.get("query_name"),
-        *_search_args(fields),
-        user_id=g.user.id,
+        query_id, url, data.get("query_name"), *_search_args(fields), user_id=g.user.id
     )
-    if success and _request_scrape():
+    if not success:
+        return _reply("error", message, 400)
+    if _request_scrape():
         message += " Searching now: results appear in Items within a few seconds."
-    flash(message, "success" if success else "error")
-    return redirect(url_for("queries"))
+    return _reply("success", message)
+
+
+@app.delete("/api/queries/<int:query_id>")
+def api_remove_query(query_id):
+    message, success = core.process_remove_query(query_id, g.user.id)
+    return _reply("success", message) if success else _reply("error", message, 404)
+
+
+@app.delete("/api/queries")
+def api_remove_all_queries():
+    message, success = core.process_remove_query("all", g.user.id)
+    return _reply("success", message) if success else _reply("error", message, 400)
 
 
 # Brand suggestions: {(domain, keyword): (timestamp, results)}
@@ -512,7 +603,7 @@ def search_brands(domain, keyword, limit=10):
         return results
 
 
-@app.route("/api/brands")
+@app.get("/api/brands")
 def api_brands():
     keyword = " ".join(request.args.get("q", "").split())[:50]
     domain = request.args.get("domain", search_builder.DEFAULT_DOMAIN)
@@ -530,6 +621,10 @@ def api_brands():
         )
 
 
+# ---------------------------------------------------------------------------
+# Items
+# ---------------------------------------------------------------------------
+
 ITEM_SORT_LABELS = {
     "newest": "Newest first",
     "oldest": "Oldest first",
@@ -538,8 +633,8 @@ ITEM_SORT_LABELS = {
 }
 
 
-@app.route("/items")
-def items():
+@app.get("/api/items")
+def api_items():
     user_id = g.user.id
     limit = _int_arg("limit", 50, 1, 500)
     sort = request.args.get("sort", "newest")
@@ -547,22 +642,20 @@ def items():
         sort = "newest"
     selected = request.args.get("query", "")
     query_id = int(selected) if selected.isdigit() else None
-
-    formatted_queries = _format_queries(db.get_queries(user_id=user_id), user_id)
-    selected_query_display = next(
-        (q["display"] for q in formatted_queries if q["query_id"] == query_id), None
-    )
-    return render_template(
-        "items.html",
-        items=_format_items(
-            db.get_items(limit=limit, query_id=query_id, sort=sort, user_id=user_id)
-        ),
-        queries=formatted_queries,
-        selected_query=selected,
-        selected_query_display=selected_query_display,
-        limit=limit,
-        sort=sort,
-        sort_options=ITEM_SORT_LABELS,
+    return jsonify(
+        {
+            "items": _format_items(
+                db.get_items(limit=limit, query_id=query_id, sort=sort, user_id=user_id)
+            ),
+            "queries": _format_queries(db.get_queries(user_id=user_id), user_id),
+            "sort_options": [
+                {"value": value, "label": label}
+                for value, label in ITEM_SORT_LABELS.items()
+            ],
+            "query": query_id,
+            "sort": sort,
+            "limit": limit,
+        }
     )
 
 
@@ -633,57 +726,75 @@ def validate_settings_form(form, is_admin=False):
     return values, errors
 
 
-@app.route("/settings")
-def settings():
-    values = db.get_user_settings(g.user.id)
-    has_ntfy_token = bool(values.get("ntfy_token"))
-    has_ebay_secret = bool(values.get("ebay_client_secret"))
-    # Never send secrets back to the browser.
-    values["ntfy_token"] = ""
-    values["ebay_client_secret"] = ""
-    return render_template(
-        "settings.html",
-        params=values,
-        has_ntfy_token=has_ntfy_token,
-        has_ebay_secret=has_ebay_secret,
-        secret_placeholder=SECRET_PLACEHOLDER,
-    )
+def _settings_json(user_id):
+    values = db.get_user_settings(user_id)
+    # Never send secrets back to the browser: only whether one is saved.
+    return {
+        "notifications_enabled": values.get("notifications_enabled") == "True",
+        "ntfy_url": values.get("ntfy_url", ""),
+        "ntfy_topic": values.get("ntfy_topic", ""),
+        "ntfy_priority": values.get("ntfy_priority", "3"),
+        "has_ntfy_token": bool(values.get("ntfy_token")),
+        "ebay_client_id": values.get("ebay_client_id", ""),
+        "has_ebay_secret": bool(values.get("ebay_client_secret")),
+        "ebay_min_interval": values.get("ebay_min_interval") or "300",
+        "banwords": [w for w in (values.get("banwords") or "").split("|||") if w],
+        "message_template": values.get("message_template", ""),
+    }
 
 
-@app.route("/update_settings", methods=["POST"])
-def update_settings():
-    values, errors = validate_settings_form(request.form, is_admin=g.user.is_admin)
+@app.get("/api/settings")
+def api_settings():
+    return jsonify(_settings_json(g.user.id))
+
+
+@app.put("/api/settings")
+def api_update_settings():
+    data = _body()
+    banwords = data.get("banwords")
+    if isinstance(banwords, list):
+        data["banwords"] = "|||".join(
+            str(w).strip() for w in banwords if str(w).strip()
+        )
+    values, errors = validate_settings_form(_as_form(data), is_admin=g.user.is_admin)
     if errors:
-        _flash_errors(errors)
-        flash("Settings not saved.", "warning")
-        return redirect(url_for("settings"))
+        return _invalid(errors, "Settings not saved: " + errors[0])
     db.set_user_settings(g.user.id, values)
-    flash("Settings saved.", "success")
-    return redirect(url_for("settings"))
+    return _reply("success", "Settings saved.", settings=_settings_json(g.user.id))
 
 
-@app.route("/settings/password", methods=["POST"])
-def change_password():
+@app.post("/api/settings/password")
+def api_change_password():
+    data = _body()
     row = db.get_user(g.user.id)
-    if not accounts.check_password(row[2], request.form.get("current_password", "")):
-        flash("The current password is wrong.", "error")
-        return redirect(url_for("settings"))
-    password = request.form.get("new_password", "")
-    error = accounts.validate_password(password, request.form.get("confirm_password"))
+    if not accounts.check_password(row[2], str(data.get("current_password") or "")):
+        return _invalid(["The current password is wrong."])
+    password = str(data.get("new_password") or "")
+    error = accounts.validate_password(password, data.get("confirm_password"))
     if error:
-        flash(error, "error")
-        return redirect(url_for("settings"))
+        return _invalid([error])
     password_hash = accounts.hash_password(password)
     db.set_password_hash(g.user.id, password_hash)
     # Other sessions of this account are logged out; this one stays.
     session["pw"] = accounts.session_fingerprint(password_hash)
     logger.info(f"User {g.user.username!r} changed their password")
-    flash("Password changed. Your other sessions are logged out.", "success")
-    return redirect(url_for("settings"))
+    return _reply("success", "Password changed. Your other sessions are logged out.")
 
 
-@app.route("/ntfy/test", methods=["POST"])
-def ntfy_test():
+@app.put("/api/settings/notifications")
+def api_set_notifications():
+    """Each account turns its own notifications on or off."""
+    enabled = _body().get("enabled") is True
+    db.set_user_settings(g.user.id, {"notifications_enabled": str(enabled)})
+    return _reply(
+        "success",
+        f"Your notifications are {'on' if enabled else 'off'}.",
+        enabled=enabled,
+    )
+
+
+@app.post("/api/ntfy/test")
+def api_ntfy_test():
     config = ntfy.load_config(g.user.id)
     try:
         ntfy.send_notification(
@@ -696,17 +807,17 @@ def ntfy_test():
             config,
         )
     except ntfy.NtfyError as e:
-        return jsonify({"status": "error", "message": str(e)})
-    return jsonify({"status": "success", "message": "Test notification sent."})
+        return _reply("error", str(e))
+    return _reply("success", "Test notification sent.")
 
 
-@app.route("/ebay/test", methods=["POST"])
-def ebay_test():
+@app.post("/api/ebay/test")
+def api_ebay_test():
     source = sources.get("ebay")
     settings = db.get_user_settings(g.user.id)
     error = source.setup_error(settings)
     if error:
-        return jsonify({"status": "error", "message": error})
+        return _reply("error", error)
     try:
         source.access_token(settings, force=True)
     except Exception as e:
@@ -714,18 +825,38 @@ def ebay_test():
         message = (
             str(e) if isinstance(e, sources.SourceError) else "Could not reach eBay."
         )
-        return jsonify({"status": "error", "message": message})
-    return jsonify({"status": "success", "message": "eBay accepted the credentials."})
+        return _reply("error", message)
+    return _reply("success", "eBay accepted the credentials.")
 
 
 # ---------------------------------------------------------------------------
 # System configuration (admins)
 # ---------------------------------------------------------------------------
 
+CONFIG_KEYS = (
+    "items_per_query",
+    "query_refresh_delay",
+    "ntfy_enabled",
+    "check_proxies",
+    "proxy_list",
+    "proxy_list_link",
+    "user_agents",
+    "default_headers",
+)
+CONFIG_FLAGS = ("ntfy_enabled", "check_proxies")
 
-@app.route("/config")
-def config():
-    return render_template("config.html", params=db.get_all_parameters())
+
+def _config_json():
+    params = db.get_all_parameters()
+    values = {key: params.get(key) or "" for key in CONFIG_KEYS}
+    for key in CONFIG_FLAGS:
+        values[key] = values[key] == "True"
+    return values
+
+
+@app.get("/api/config")
+def api_config():
+    return jsonify(_config_json())
 
 
 def validate_config_form(form):
@@ -769,64 +900,37 @@ def validate_config_form(form):
     return values, errors
 
 
-@app.route("/update_config", methods=["POST"])
-def update_config():
-    values, errors = validate_config_form(request.form)
+@app.put("/api/config")
+def api_update_config():
+    values, errors = validate_config_form(_as_form(_body()))
     if errors:
-        _flash_errors(errors)
-        flash("Configuration not saved.", "warning")
-        return redirect(url_for("config"))
-
+        return _invalid(errors, "Configuration not saved: " + errors[0])
     # Force a proxy re-check on next use.
     values["last_proxy_check_time"] = "1"
     db.set_parameters(values)
     logger.info(f"System configuration updated by {g.user.username!r}")
-    flash("Configuration updated", "success")
-    return redirect(url_for("config"))
+    return _reply("success", "Configuration updated.", config=_config_json())
 
 
-@app.route("/control/<process_name>/<action>", methods=["POST"])
-def control_process(process_name, action):
-    if action not in ("start", "stop"):
-        return jsonify({"status": "error", "message": "Invalid action"})
+@app.get("/api/system/ntfy")
+def api_ntfy_sender():
+    return jsonify({"running": db.get_parameter("ntfy_process_running") == "True"})
 
-    if process_name == "notifications":
-        # Each account turns its own notifications on or off.
-        db.set_user_settings(
-            g.user.id, {"notifications_enabled": str(action == "start")}
-        )
-        state = "on" if action == "start" else "off"
-        return jsonify(
-            {"status": "success", "message": f"Your notifications are {state}."}
-        )
 
-    if process_name != "ntfy":
-        return jsonify({"status": "error", "message": "Invalid process name"})
-    if not g.user.is_admin:
-        return (
-            jsonify(
-                {"status": "error", "message": "Only admins control the ntfy sender."}
-            ),
-            403,
-        )
+@app.put("/api/system/ntfy")
+def api_set_ntfy_sender():
+    """Start or stop the ntfy sender of every account."""
+    start = _body().get("running") is True
     key = "ntfy_process_running"
     running = db.get_parameter(key) == "True"
     label = "ntfy sender"
-    if action == "start":
-        if running:
-            return jsonify({"status": "warning", "message": f"{label} already running"})
-        db.set_parameter(key, "True")
-    else:
-        if not running:
-            return jsonify({"status": "warning", "message": f"{label} not running"})
-        db.set_parameter(key, "False")
+    if start == running:
+        state = "already running" if running else "not running"
+        return _reply("warning", f"{label} {state}", running=running)
+    db.set_parameter(key, str(start))
+    action = "start" if start else "stop"
     logger.info(f"{label} {action} requested by {g.user.username!r}")
-    return jsonify({"status": "success", "message": f"{label} {action} requested"})
-
-
-@app.route("/control/status", methods=["GET"])
-def process_status():
-    return jsonify({"ntfy": db.get_parameter("ntfy_process_running") == "True"})
+    return _reply("success", f"{label} {action} requested", running=start)
 
 
 # ---------------------------------------------------------------------------
@@ -834,96 +938,95 @@ def process_status():
 # ---------------------------------------------------------------------------
 
 
-@app.route("/users")
-def users():
-    rows = [
+@app.get("/api/users")
+def api_users():
+    return jsonify(
         {
-            "id": row[0],
-            "username": row[1],
-            "is_admin": row[2],
-            "created_at": row[3].strftime("%Y-%m-%d"),
-            "queries": row[4],
+            "users": [
+                {
+                    "id": row[0],
+                    "username": row[1],
+                    "is_admin": row[2],
+                    "created_at": row[3].strftime("%Y-%m-%d"),
+                    "queries": row[4],
+                }
+                for row in db.list_users()
+            ]
         }
-        for row in db.list_users()
-    ]
-    return render_template("users.html", users=rows)
+    )
 
 
-@app.route("/users/add", methods=["POST"])
-def add_user():
-    username = request.form.get("username", "").strip()
-    password = request.form.get("password", "")
+@app.post("/api/users")
+def api_add_user():
+    data = _body()
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "")
     error = accounts.validate_username(username) or accounts.validate_password(password)
     if error:
-        flash(error, "error")
-        return redirect(url_for("users"))
-    is_admin = "is_admin" in request.form
+        return _invalid([error])
+    is_admin = data.get("is_admin") is True
     user_id = db.create_user(
         username, accounts.hash_password(password), is_admin=is_admin
     )
     if user_id is None:
-        flash(f'The username "{username}" is taken.', "error")
-        return redirect(url_for("users"))
+        return _reply("error", f'The username "{username}" is taken.', 409)
     logger.info(f"User {username!r} created by {g.user.username!r}")
-    flash(
+    return _reply(
+        "success",
         f'Account "{username}" created. Give them the password; '
         "they can change it in My settings.",
-        "success",
+        201,
     )
-    return redirect(url_for("users"))
 
 
 def _other_user(user_id):
-    """The target account of an admin action, or None if it does not exist or is the admin themself."""
+    """(row, error reply): the target of an admin action, which must exist and not be the admin themself."""
     if user_id == g.user.id:
-        flash("Use My settings for your own account.", "error")
-        return None
+        return None, _reply("error", "Use My settings for your own account.", 400)
     row = db.get_user(user_id)
     if row is None:
-        flash("Account not found.", "error")
-    return row
+        return None, _reply("error", "Account not found.", 404)
+    return row, None
 
 
-@app.route("/users/<int:user_id>/delete", methods=["POST"])
-def delete_user(user_id):
-    row = _other_user(user_id)
-    if row is not None:
-        db.delete_user(user_id)
-        logger.info(f"User {row[1]!r} deleted by {g.user.username!r}")
-        flash(f'Account "{row[1]}" and all its data deleted.', "success")
-    return redirect(url_for("users"))
+@app.delete("/api/users/<int:user_id>")
+def api_delete_user(user_id):
+    row, error = _other_user(user_id)
+    if error:
+        return error
+    db.delete_user(user_id)
+    logger.info(f"User {row[1]!r} deleted by {g.user.username!r}")
+    return _reply("success", f'Account "{row[1]}" and all its data deleted.')
 
 
-@app.route("/users/<int:user_id>/password", methods=["POST"])
-def reset_user_password(user_id):
-    row = _other_user(user_id)
-    if row is not None:
-        password = request.form.get("password", "")
-        error = accounts.validate_password(password)
-        if error:
-            flash(error, "error")
-        else:
-            db.set_password_hash(user_id, accounts.hash_password(password))
-            logger.info(f"Password of {row[1]!r} reset by {g.user.username!r}")
-            flash(
-                f'Password of "{row[1]}" changed; their sessions are logged out.',
-                "success",
-            )
-    return redirect(url_for("users"))
+@app.put("/api/users/<int:user_id>/password")
+def api_reset_user_password(user_id):
+    row, error = _other_user(user_id)
+    if error:
+        return error
+    password = str(_body().get("password") or "")
+    problem = accounts.validate_password(password)
+    if problem:
+        return _invalid([problem])
+    db.set_password_hash(user_id, accounts.hash_password(password))
+    logger.info(f"Password of {row[1]!r} reset by {g.user.username!r}")
+    return _reply(
+        "success", f'Password of "{row[1]}" changed; their sessions are logged out.'
+    )
 
 
-@app.route("/users/<int:user_id>/admin", methods=["POST"])
-def set_user_admin(user_id):
-    row = _other_user(user_id)
-    if row is not None:
-        make_admin = request.form.get("is_admin") == "true"
-        db.set_admin(user_id, make_admin)
-        logger.info(f"User {row[1]!r} admin={make_admin} set by {g.user.username!r}")
-        flash(
-            f'"{row[1]}" is {"now an admin" if make_admin else "no longer an admin"}.',
-            "success",
-        )
-    return redirect(url_for("users"))
+@app.put("/api/users/<int:user_id>/admin")
+def api_set_user_admin(user_id):
+    row, error = _other_user(user_id)
+    if error:
+        return error
+    make_admin = _body().get("is_admin") is True
+    db.set_admin(user_id, make_admin)
+    logger.info(f"User {row[1]!r} admin={make_admin} set by {g.user.username!r}")
+    return _reply(
+        "success",
+        f'"{row[1]}" is {"now an admin" if make_admin else "no longer an admin"}.',
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -931,34 +1034,30 @@ def set_user_admin(user_id):
 # ---------------------------------------------------------------------------
 
 
-@app.route("/allowlist")
-def allowlist():
-    return render_template("allowlist.html", countries=db.get_allowlist(g.user.id))
+@app.get("/api/allowlist")
+def api_allowlist():
+    return jsonify({"countries": db.get_allowlist(g.user.id)})
 
 
-@app.route("/add_country", methods=["POST"])
-def add_country():
-    country = request.form.get("country", "").strip()
+@app.post("/api/allowlist")
+def api_add_country():
+    country = str(_body().get("country") or "").strip()
     if not country:
-        flash("No country provided", "error")
-    else:
-        message, success = core.process_add_country(country, g.user.id)
-        flash(message, "success" if success else "warning")
-    return redirect(url_for("allowlist"))
+        return _invalid(["No country provided."])
+    message, success = core.process_add_country(country, g.user.id)
+    return _reply("success", message, 201) if success else _reply("warning", message)
 
 
-@app.route("/remove_country/<country>", methods=["POST"])
-def remove_country(country):
+@app.delete("/api/allowlist/<country>")
+def api_remove_country(country):
     message, success = core.process_remove_country(country, g.user.id)
-    flash(message, "success" if success else "error")
-    return redirect(url_for("allowlist"))
+    return _reply("success", message) if success else _reply("error", message, 404)
 
 
-@app.route("/clear_allowlist", methods=["POST"])
-def clear_allowlist():
+@app.delete("/api/allowlist")
+def api_clear_allowlist():
     db.clear_allowlist(g.user.id)
-    flash("Allowlist cleared", "success")
-    return redirect(url_for("allowlist"))
+    return _reply("success", "Allowlist cleared.")
 
 
 # ---------------------------------------------------------------------------
@@ -995,12 +1094,7 @@ def _read_log_entries():
     return _log_cache["entries"]
 
 
-@app.route("/logs")
-def logs():
-    return render_template("logs.html")
-
-
-@app.route("/api/logs")
+@app.get("/api/logs")
 def api_logs():
     offset = _int_arg("offset", 0, 0, 10**7)
     limit = _int_arg("limit", 100, 1, 1000)

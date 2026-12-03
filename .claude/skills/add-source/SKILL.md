@@ -16,9 +16,9 @@ or `sources/vinted.py` (wraps a client). Checklist:
    domains only (see `ebay._safe_url`).
 3. Map the generic search fields (`search_text`, `price_from`, `price_to`, `currency`, `status_ids`) to the
    source's parameters. Compute `total_price` as what the buyer pays that the max price should cover.
-4. Credentials: new `parameters` keys via a migration (`new-migration` skill), a Configuration card, secret never
-   rendered back, a test button. Quotas: `min_interval_parameter`.
-5. Register in `sources/__init__.py`. Source-specific form fields go in `queries.html` (`query_builder` macro)
-   and `parse_options()`.
+4. Credentials: per account, in `db.USER_SETTING_DEFAULTS`, a card in `frontend/src/views/SettingsView.vue`, secret
+   never sent back (`has_*` flag in `_settings_json`), a test endpoint and button. Quotas: `min_interval_parameter`.
+5. Register in `sources/__init__.py`. Source-specific form fields go in `frontend/src/components/QueryBuilder.vue`
+   (+ `QueryForm` in `src/lib/types.ts`, `_form_model` in `web_ui.py`) and `parse_options()`.
 6. Tests with mocked HTTP in `tests/test_sources.py`; docs in README.md and DESIGN.md (Sources table).
 7. Run the `test` skill, then the `run-stack` skill.

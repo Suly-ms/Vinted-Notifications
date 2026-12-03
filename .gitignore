@@ -13,3 +13,7 @@ venv/
 /data/
 *.db
 .env
+# Frontend (Vue): dependencies and the build served by Flask
+/frontend/node_modules/
+/web_ui_plugin/dist/
+*.tsbuildinfo

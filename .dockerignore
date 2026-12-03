@@ -51,3 +51,7 @@ docker-compose.yml
 .ruff_cache/
 tests/
 .claude/
+
+# Frontend: dependencies are installed and the app is built inside the image
+frontend/node_modules/
+web_ui_plugin/dist/

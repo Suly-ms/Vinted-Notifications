@@ -119,13 +119,23 @@ Deployment settings are environment variables: `DATABASE_URL`, `WEB_UI_USERNAME`
 - **ntfy process**: sends each notification with its owner's ntfy settings (cached 10 s), and skips accounts with notifications off. The process itself (`ntfy_process_running`) is controlled by admins.
 - **Upgrade** (migration 010): existing data and personal settings go to an admin account without password; on start, `bootstrap_admin_account()` gives it `WEB_UI_USERNAME` / `WEB_UI_PASSWORD`. A fresh database gets the same admin.
 
+## Web UI
+
+The web UI is a single-page app talking to a JSON API, both served by the same waitress process:
+
+- **Front** (`frontend/`): Vue 3 + TypeScript, Vue Router, Tailwind CSS 4 and daisyUI 5 (light and dark themes), bootstrap-icons, built by Vite. `npm run build` writes `web_ui_plugin/dist/`; the Docker image builds it in a Node stage, so the repository holds no built files. `src/lib/api.ts` is the only HTTP client; `src/lib/session.ts` keeps the current user, the CSRF token and the version info.
+- **API** (`web_ui_plugin/web_ui.py`): JSON routes under `/api/` (session and login, dashboard, queries and brands, items, settings, allowlist; system config, ntfy sender, users and logs for admins). Bodies are JSON; `_as_form()` maps them onto the form validators already used by the scraper side (`search_builder.parse_form`, settings and config validation). Errors are JSON too (`{status, message, errors?}`), including 401/403/404.
+- **Serving**: `/assets/*` serves the hashed bundles; any other non-API path returns `index.html`, and Vue Router handles it. Unknown `/api/` paths are 404, never the SPA.
+- **Development**: `npm run dev` in `frontend/` runs Vite with hot reload and proxies `/api` to a running backend (`API_TARGET`, default `http://127.0.0.1:8000`).
+
 ## Web UI security
 
 - Login form and a signed session cookie (`HttpOnly`, `SameSite=Strict`, 30 days, `Secure` with `SESSION_COOKIE_SECURE`). The session stores the user id and a fingerprint of the password hash: changing a password or deleting the account ends its sessions. The session is renewed on login.
 - Failed logins are throttled: 5 failures per username or client address in 5 minutes block further attempts for that window.
 - Every data access in the web UI is scoped by `g.user.id`; admin-only endpoints are listed in `ADMIN_ENDPOINTS`.
-- Per-session CSRF token on every POST, including login.
-- Strict CSP: Bootstrap is vendored locally, so there are no third-party origins.
+- Per-session CSRF token on every POST, PUT and DELETE, including login, sent in the `X-CSRF-Token` header. `GET /api/session` gives the token to the front.
+- Strict CSP (`script-src 'self'`, no inline scripts): the front is bundled by Vite and served from the same origin, so there are no third-party origins.
+- API responses are `Cache-Control: no-store`; the SPA's `index.html` is `no-cache`, hashed assets under `/assets/` are cached for a year.
 - The ntfy token and eBay secret are write-only.
 - All settings are validated before they are saved.
 

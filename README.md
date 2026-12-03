@@ -15,7 +15,7 @@ Sources are pluggable: more marketplaces can be added later (see [AGENTS.md](AGE
 
 ## Features
 
-- **Web UI**: manage queries, filters and settings from your browser, behind a login.
+- **Web UI**: a single-page app (Vue 3, light and dark themes, works on mobile) to manage searches, items, filters and settings, behind a login. Several accounts, each with its own data.
 - **Several marketplaces**: one search runs on Vinted (every domain), eBay (official Browse API, 14 sites), or both.
   Each listing shows where it comes from.
 - **Push notifications with ntfy**: on the public ntfy.sh server or your own. Each notification shows the item photo and opens the listing.
@@ -45,7 +45,7 @@ Then:
    - Click **Send test notification** to check the setup.
 3. In the [ntfy app](https://ntfy.sh/docs/subscribe/phone/) (Android, iOS or web), subscribe to the same server and topic.
 4. As admin, start the **ntfy sender** in **System** (and tick "Start the ntfy sender automatically").
-5. Create a search in **Queries**: keywords, brands, price, condition.
+5. Create a search in **Searches**: keywords, brands, price, condition.
 6. Optional: create accounts for other people in **Users**.
 
 ### Accounts
@@ -74,10 +74,11 @@ The web UI is published on `127.0.0.1` only. For remote access, read [SECURITY.m
 
 ## Running without Docker
 
-Prerequisites: Python 3.12 or later, and a PostgreSQL 14+ database.
+Prerequisites: Python 3.12 or later, Node.js 24 (to build the web UI), and a PostgreSQL 14+ database.
 
 ```bash
 pip install -r requirements.txt
+(cd frontend && npm ci && npm run build)   # web UI, needs Node 24; writes web_ui_plugin/dist
 export DATABASE_URL=postgresql://vinted:secret@localhost:5432/vinted
 export WEB_UI_PASSWORD=choose-one
 python deal_watcher.py
@@ -94,7 +95,7 @@ The schema is created automatically on first start (`migrations/`).
 | Page | Purpose |
 | --- | --- |
 | Dashboard | Your statistics, recent items, turn your notifications on or off |
-| Queries | Create, edit and remove searches (keywords, country, brands, price, condition) |
+| Searches | Create, edit and remove searches (keywords, country, brands, price, condition) |
 | Items | Browse the items found, filtered by query |
 | Allowlist | Restrict notifications to sellers from given countries (ISO 3166 codes, e.g. `FR`) |
 | My settings | Your ntfy topic, eBay keys, banwords, message template and password |
@@ -104,7 +105,7 @@ The schema is created automatically on first start (`migrations/`).
 
 ### Searches
 
-Create searches on the **Queries** page, without leaving the interface:
+Create searches on the **Searches** page, without leaving the interface:
 
 - **Search on**: Vinted, eBay, or both. eBay needs API keys first (see [eBay](#ebay)).
 - **Keywords**, **Vinted site** (vinted.fr, .de, .co.uk…) and **eBay site** (ebay.fr, .de, .co.uk, .com…).
@@ -120,7 +121,7 @@ A Vinted search needs keywords or at least one brand; an eBay search needs keywo
 
 ### Notification template
 
-The notification title is the item title. The body is built from the template set in **Configuration → Advanced**. Available placeholders: `{title}`, `{price}`, `{total}` (what the max price applies to), `{costs}` (what is added to the price, e.g. `+ 0.95 EUR protection, shipping extra` or `+ 4.99 EUR shipping`), `{fee}` (Vinted buyer protection), `{shipping}` (eBay), `{source}` (Vinted, eBay), `{brand}`, `{size}`, `{url}`, `{image}`.
+The notification title is the item title. The body is built from the template set in **My settings → Filters and message**. Available placeholders: `{title}`, `{price}`, `{total}` (what the max price applies to), `{costs}` (what is added to the price, e.g. `+ 0.95 EUR protection, shipping extra` or `+ 4.99 EUR shipping`), `{fee}` (Vinted buyer protection), `{shipping}` (eBay), `{source}` (Vinted, eBay), `{brand}`, `{size}`, `{url}`, `{image}`.
 
 ```text
 💶 {total} ({price} {costs})
@@ -134,14 +135,14 @@ The notification title is the item title. The body is built from the template se
 eBay searches use the official [Browse API](https://developer.ebay.com/api-docs/buy/browse/overview.html), which is free:
 
 1. Create an account on [developer.ebay.com](https://developer.ebay.com) and create an application (keyset).
-2. Copy the **Production** Client ID (App ID) and Client Secret (Cert ID) to **My settings → eBay**, save, then click **Test eBay connection**. Each account uses its own keys and quota.
+2. Copy the **Production** Client ID (App ID) and Client Secret (Cert ID) to **My settings → eBay**, save, then click **Test the connection**. Each account uses its own keys and quota.
 3. Tick **eBay** on your searches.
 
 The default quota is 5,000 calls a day. Each eBay search runs at most every **Search interval per query** seconds (300 s by default, about 17 eBay searches). The secret is never shown again in the web UI.
 
 ### Proxies
 
-Configure them in **Configuration → Proxy Settings**:
+An admin configures them in **System → Proxies**:
 
 - Separate several proxies with `;`.
 - Supported formats: `host:port`, `http://user:pass@host:port`, `socks5://host:port`.

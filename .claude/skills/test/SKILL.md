@@ -38,7 +38,16 @@ docker run --rm --network host -v "$PWD":/app -w /app \
 - Run one file or test with `python -m pytest -q tests/test_core.py -k name`.
 - Without `TEST_DATABASE_URL`, DB tests are skipped. Report that, do not call the run green.
 
-## 3. Report
+## 3. Front (when `frontend/` changed)
+
+```bash
+docker run --rm -v "$PWD":/app -w /app/frontend --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  node:24-alpine sh -c 'npm ci --no-audit --no-fund && npm run build'
+```
+
+`npm run build` type-checks (`vue-tsc`) before bundling into `web_ui_plugin/dist/`.
+
+## 4. Report
 
 Give the pass/fail count and the first failing assertion verbatim. Do not claim success if any step failed.
 

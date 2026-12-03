@@ -10,14 +10,14 @@
   "python.testing.pytestEnabled": true,
   "python.testing.unittestEnabled": false,
   "python.testing.pytestArgs": ["tests"],
-  "files.associations": {
-    "web_ui_plugin/templates/*.html": "jinja-html"
-  },
-  "emmet.includeLanguages": { "jinja-html": "html" },
+  "files.associations": { "*.css": "tailwindcss" },
   "files.exclude": {
     "**/__pycache__": true,
     "**/.pytest_cache": true,
     "**/.ruff_cache": true
   },
-  "search.exclude": { "web_ui_plugin/static/vendor": true }
+  "search.exclude": {
+    "frontend/node_modules": true,
+    "web_ui_plugin/dist": true
+  }
 }

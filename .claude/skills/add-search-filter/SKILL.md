@@ -24,9 +24,9 @@ A local filter applies to every source automatically. A source-only option belon
 3. **`search_builder.py`**: parse and validate it in `parse_form` (bounded lengths, deduplicated, errors appended to `errors`), carry it through `parse_url`, `describe` (short summary text), `form_values` and `empty_form_values`.
    For a URL filter: emit it in `build_url` and read it back in `parse_url`. Keep `core.normalize_query` passing.
 4. **`core.py`**: pass it through `process_query` / `process_update_query`. Load it in `_QueryFilters.__init__` and test it in `_QueryFilters.accepts`. Compare titles with `normalize_text` (case and accents ignored).
-5. **`web_ui_plugin/web_ui.py`**: pass the field from `fields` in `/add_query` and `/update_query`, and load it in `_format_queries` for the edit form.
-6. **`web_ui_plugin/templates/queries.html`**: add the input in the `query_builder` macro, with `maxlength`, a `form-text` hint and `{{ prefix }}-` ids. No inline scripts (CSP). Dynamic JS uses `textContent`.
-7. **Tests**: `tests/test_search_builder.py` (parse, round-trip, describe), `tests/test_core.py` (accept/reject), `tests/test_db.py` (store and update), `tests/test_web_ui.py` (form POST with CSRF).
+5. **`web_ui_plugin/web_ui.py`**: pass the field from `fields` in `api_add_query` / `api_update_query` (`_search_args`), and add it to `_form_model` so the edit form gets it back. A JSON list becomes a repeated form key, `true` becomes `"on"` (`_as_form`).
+6. **Front**: add the field to `QueryForm` in `frontend/src/lib/types.ts` and the input to `frontend/src/components/QueryBuilder.vue` (daisyUI `fieldset`, `maxlength`, a short hint, server errors shown by `FormErrors`). Text only, never `v-html`. Run `npm run typecheck` in `frontend/`.
+7. **Tests**: `tests/test_search_builder.py` (parse, round-trip, describe), `tests/test_core.py` (accept/reject), `tests/test_db.py` (store and update), `tests/test_web_ui.py` (JSON POST/PUT with the `X-CSRF-Token` header).
 8. **Docs**: README feature list and DESIGN.md if the data model changed.
 9. Run the `test` skill, then rebuild the stack (`run-stack` skill). Saving a query triggers an immediate scrape.
 

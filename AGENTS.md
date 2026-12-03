@@ -5,7 +5,7 @@ Humans should read [README.md](README.md), [DESIGN.md](DESIGN.md) and [CONTRIBUT
 
 ## Project in one paragraph
 
-Deal Watcher (formerly Vinted-Notifications) polls second-hand marketplaces (sources: Vinted's unofficial catalog API and eBay's official Browse API) for user-defined searches and pushes new listings to ntfy. It is a Python 3.12+ app made of several `multiprocessing` processes (start method `spawn`) that share a PostgreSQL database. A Flask web UI, served by waitress on port 8000 behind a login (multi-account, admins create accounts), is the control panel. See [DESIGN.md](DESIGN.md) for the architecture.
+Deal Watcher (formerly Vinted-Notifications) polls second-hand marketplaces (sources: Vinted's unofficial catalog API and eBay's official Browse API) for user-defined searches and pushes new listings to ntfy. It is a Python 3.12+ app made of several `multiprocessing` processes (start method `spawn`) that share a PostgreSQL database. The control panel is a Vue 3 + TypeScript single-page app (`frontend/`) talking to a Flask JSON API, both served by waitress on port 8000 behind a login (multi-account, admins create accounts). See [DESIGN.md](DESIGN.md) for the architecture.
 
 ## Layout
 
@@ -21,7 +21,8 @@ Deal Watcher (formerly Vinted-Notifications) polls second-hand marketplaces (sou
 | `pyVintedVN/` | Vendored Vinted API client (`Requester`, `Items.search`, `Item`). |
 | `proxies.py` | Proxy list loading, checking and rotation. |
 | `ntfy_plugin/ntfy.py` | ntfy sender (JSON publish, retries). |
-| `web_ui_plugin/` | Flask app, Jinja templates, and Bootstrap vendored in `static/vendor/`. |
+| `web_ui_plugin/` | Flask JSON API under `/api/`; also serves the built front from `web_ui_plugin/dist/` (generated, not committed). |
+| `frontend/` | Vue 3 + TypeScript + Vite front (Tailwind CSS 4 + daisyUI 5). `src/lib/api.ts` is the only HTTP client; pages in `src/views/`, shared pieces in `src/components/`. |
 | `scripts/import_sqlite.py` | One-shot import from a 1.x SQLite database (into the first admin account). |
 | `scripts/reset_password.py` | Set an account password from the command line. |
 | `tests/` | pytest suite. `test_db.py` needs `TEST_DATABASE_URL`. |
@@ -35,6 +36,12 @@ ruff check . && black --check .
 TEST_DATABASE_URL=postgresql://... pytest      # WIPES that database's public schema
 DATABASE_URL=postgresql://... WEB_UI_PASSWORD=x python deal_watcher.py
 docker compose up -d --build                    # needs .env (see .env.example)
+
+# Front (Node 24). The dev server proxies /api to http://127.0.0.1:8000 (override with API_TARGET).
+cd frontend && npm ci
+npm run dev                                     # http://localhost:5173, hot reload
+npm run typecheck
+npm run build                                   # writes ../web_ui_plugin/dist, served by Flask
 ```
 
 ## Agent skills
@@ -67,10 +74,11 @@ Recommended VS Code extensions are listed in `.vscode/extensions.json`.
 6. **Process targets must be picklable** (module-level functions), because the start method is `spawn`. Never create a DB pool before forking or spawning; `db` creates one lazily per process.
 7. **Every outgoing HTTP call has a `timeout=`.**
 8. **Web UI:**
-   - Every POST needs the CSRF token (`base.html` injects it into forms and `fetch`).
-   - Insert dynamic data with `textContent`, never `innerHTML`.
-   - Do not add external scripts or styles: the CSP forbids them. Vendor them under `static/vendor/`.
-   - Never render secrets (the ntfy token) back into pages.
+   - The front only talks to `/api/` through `frontend/src/lib/api.ts`, which sends the session's CSRF token in `X-CSRF-Token` on every non-GET request. Flask rejects any POST/PUT/DELETE without it.
+   - API routes return JSON: `_reply()` for `{status, message}` answers, `_invalid(errors)` for 400 validation errors. Request bodies are JSON; `_as_form()` turns them into a form so the existing validators (`search_builder.parse_form`, `validate_settings_form`, `validate_config_form`) are reused.
+   - Render data with Vue text interpolation. Never use `v-html` or `innerHTML`.
+   - Do not load external scripts, styles or fonts: the CSP forbids them. Add front dependencies with `npm` in `frontend/` (bundled by Vite).
+   - Never send secrets (ntfy token, eBay secret) back to the browser: the API returns `has_*` flags instead.
 9. **Notifications** are dicts built by `core.build_notification`: `title`, `message`, `url`, `photo_url`, `price`, `total`, `brand`, `source`, `source_label`. Plugins consume this shape. Do not parse the formatted message.
 10. **Users never paste marketplace URLs.** Searches are built with `search_builder`; new filters belong there. **Query URLs must still pass `core.normalize_query`** (Vinted hosts only). The Vinted source sends cookies to the query host.
 11. **Everything personal belongs to an account.** In the web UI, always pass `g.user.id` to `db`/`core` (queries, items, allowlist, user settings); never call an unscoped `db` function from a route. Personal settings live in `user_settings` (`db.get_user_settings`); system settings in `parameters`, admin-only. New admin endpoints go in `web_ui.ADMIN_ENDPOINTS`.
@@ -83,7 +91,7 @@ Recommended VS Code extensions are listed in `.vscode/extensions.json`.
 1. Create `sources/<name>.py` with a `Source` subclass: set `name` (stored in the database, never rename it) and `label`, implement `search(query_url, fields, options, limit)`. Return listings with the attributes listed in `sources/base.py`, with ids as strings or ints and https links checked against the source's domains.
 2. Override what applies: `setup_error()` (missing credentials), `begin_cycle()`, `validate()`, `default_options()` / `parse_options()` (source-specific form fields, stored in `queries.source_options[name]`), `describe()`, `min_interval_parameter` (API quota).
 3. Register an instance in `SOURCES` in `sources/__init__.py`. The search form shows a checkbox for it automatically.
-4. Source-specific form fields go in the `query_builder` macro of `queries.html`. Credentials go in `parameters` (migration with `ON CONFLICT DO NOTHING`), are edited on the Configuration page and are never rendered back.
+4. Source-specific form fields go in `frontend/src/components/QueryBuilder.vue` (and the `QueryForm` type in `frontend/src/lib/types.ts`); `_form_model` in `web_ui.py` sends their saved values back to the edit form. Credentials belong to the account: add them to `db.USER_SETTING_DEFAULTS`, edit them in My settings (`frontend/src/views/SettingsView.vue`) and never send them back (return a `has_*` flag).
 5. Add tests with mocked HTTP responses (see `tests/test_sources.py`), and document the source in README.md and DESIGN.md (Sources table).
 
 ## Known issues
