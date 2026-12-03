@@ -12,6 +12,8 @@ def test_migrations_are_idempotent(clean_db):
     admin = clean_db.first_admin_id()
     topic = clean_db.get_user_settings(admin)["ntfy_topic"]
     assert topic.startswith("vinted-") and len(topic) == len("vinted-") + 20
+    # Migration 011: the repository was renamed.
+    assert params["github_url"] == "https://github.com/Suly-ms/deal-watcher"
 
 
 def test_queries_crud(clean_db):

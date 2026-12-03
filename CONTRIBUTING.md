@@ -58,7 +58,7 @@ CI runs every check on Python 3.12, 3.13 and 3.14 against PostgreSQL 18.
 - **Untrusted data:** item fields come from Vinted sellers, and queries come from users. Render them with Vue text interpolation, never `v-html`.
 - **Dependencies:** pin exact versions in `requirements.txt`. Front dependencies go in `frontend/package.json`; commit `package-lock.json`.
 - **Security fixes:** report them privately first (see [SECURITY.md](SECURITY.md)).
-- **Releases:** bump `version.py`, then publish a GitHub release. The release builds and pushes the multi-arch Docker image.
+- **Releases:** bump `version.py`, merge into `main`, then publish a GitHub release tagged `vX.Y.Z`. The release workflow builds the multi-arch image and pushes it to `ghcr.io/suly-ms/deal-watcher` (`vX.Y.Z` and `latest`). The web UI compares `version.py` with the latest release tag.
 
 ## License
 

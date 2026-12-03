@@ -169,7 +169,19 @@ git pull
 docker compose up -d --build
 ```
 
-Database migrations run automatically at startup.
+Database migrations run automatically at startup. The web UI footer shows when a new release is out.
+
+### Prebuilt image
+
+Each release publishes a multi-arch image (amd64, arm64) to GitHub Container Registry:
+`ghcr.io/suly-ms/deal-watcher:latest` (or a version tag such as `v2.3.0`). To use it instead of building locally,
+replace `build: .` and `image: deal-watcher:local` in `docker-compose.yml` with:
+
+```yaml
+    image: ghcr.io/suly-ms/deal-watcher:latest
+```
+
+Then update with `docker compose pull && docker compose up -d`.
 
 ## Documentation
 
