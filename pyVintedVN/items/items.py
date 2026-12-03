@@ -1,156 +1,91 @@
+import time as _time
+from urllib.parse import parse_qsl, urlparse
+
+from logger import get_logger
 from pyVintedVN.items.item import Item
 from pyVintedVN.requester import requester
-from urllib.parse import urlparse, parse_qsl
-from requests.exceptions import HTTPError
-from typing import List, Dict, Optional
 from pyVintedVN.settings import Urls
+
+logger = get_logger(__name__)
+
+# Website URL parameter -> catalogue API parameter. Multi-valued parameters are joined with commas.
+# Since September 2026 most filters are "attribute_ids[<name>]"; country and city kept their names.
+_LIST_PARAMS = {
+    "video_game_platform_ids[]": "attribute_ids[video_game_platform]",
+    "catalog[]": "attribute_ids[catalog]",
+    "color_ids[]": "attribute_ids[color]",
+    "brand_ids[]": "attribute_ids[brand]",
+    "size_ids[]": "attribute_ids[size]",
+    "material_ids[]": "attribute_ids[material]",
+    "status_ids[]": "attribute_ids[status]",
+    "country_ids[]": "country_ids",
+    "city_ids[]": "city_ids",
+}
+_SCALAR_PARAMS = ("currency", "price_to", "price_from", "order")
 
 
 class Items:
-    """
-    A class for searching and retrieving items from Vinted.
-
-    This class provides methods to search for items on Vinted using a search URL
-    and to parse Vinted search URLs into API parameters.
-
-    Example:
-        >>> items = Items()
-        >>> results = items.search("https://www.vinted.fr/catalog?search_text=shoes")
-    """
+    """Search Vinted listings from a website catalog URL."""
 
     def search(
         self,
         url: str,
         nbr_items: int = 20,
         page: int = 1,
-        time: Optional[int] = None,
+        time: int | None = None,
         json: bool = False,
-    ) -> List[Item]:
+        include_promoted: bool = False,
+    ) -> list[Item]:
+        """Return the listings for a Vinted search URL, without promoted listings by default.
+
+        Malformed listings are skipped. Raises ``requests.HTTPError`` if the API call fails, and
+        ``VintedSessionError`` if no anonymous session can be obtained.
         """
-        Retrieve items from a given search URL on Vinted.
-
-        Args:
-            url (str): The URL of the search on Vinted.
-            nbr_items (int, optional): Number of items to be returned. Defaults to 20.
-            page (int, optional): Page number to be returned. Defaults to 1.
-            time (int, optional): Timestamp to filter items by time. Defaults to None. Looks like it doesn't work though.
-            json (bool, optional): Whether to return raw JSON data instead of Item objects.
-                Defaults to False.
-
-        Returns:
-            List[Item]: A list of Item objects.
-
-        Raises:
-            HTTPError: If the request to the Vinted API fails.
-        """
-        # Extract the domain from the URL and set the locale
-        locale = urlparse(url).netloc
-        requester.set_locale(locale)
-
-        # Parse the URL to get the API parameters
+        site_host = urlparse(url).netloc
+        requester.set_locale(site_host)
         params = self.parse_url(url, nbr_items, page, time)
 
-        # Construct the API URL
-        api_url = (
-            f"https://{locale}{Urls.VINTED_API_URL}/{Urls.VINTED_PRODUCTS_ENDPOINT}"
-        )
+        response = requester.api_get(site_host, Urls.VINTED_SEARCH_PATH, params)
+        response.raise_for_status()
+        raw_items = response.json().get("items", [])
+        if json:
+            return raw_items
 
-        try:
-            # Make the request to the Vinted API
-            response = requester.get(url=api_url, params=params)
-            response.raise_for_status()
-
-            # Parse the response
-            items = response.json()
-            items = items["items"]
-
-            # Return either Item objects or raw JSON data
-            if not json:
-                return [Item(_item) for _item in items]
-            else:
-                return items
-
-        except HTTPError as err:
-            raise err
+        items = []
+        for raw in raw_items:
+            try:
+                item = Item(raw, site_host)
+            except ValueError as e:
+                logger.debug(f"Skipping item: {e}")
+                continue
+            if item.is_promoted and not include_promoted:
+                continue
+            items.append(item)
+        return items
 
     def parse_url(
-        self, url: str, nbr_items: int = 20, page: int = 1, time: Optional[int] = None
-    ) -> Dict:
-        """
-        Parse a Vinted search URL to get parameters for the API call.
+        self, url: str, nbr_items: int = 20, page: int = 1, time: int | None = None
+    ) -> dict:
+        """Translate a Vinted website search URL into catalogue API parameters.
 
-        Args:
-            url (str): The URL of the search on Vinted.
-            nbr_items (int, optional): Number of items to be returned. Defaults to 20.
-            page (int, optional): Page number to be returned. Defaults to 1.
-            time (int, optional): Timestamp to filter items by time. Defaults to None.
-
-        Returns:
-            Dict: A dictionary of parameters for the Vinted API.
+        Empty values are dropped: the API answers 400 to blank ``price_from``/``price_to``/``time``.
         """
-        # Parse the query parameters from the URL
         queries = parse_qsl(urlparse(url).query)
 
-        # Construct the parameters dictionary
         params = {
-            "search_text": "+".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "search_text"])
-            ),
-            "video_game_platform_ids": ",".join(
-                map(
-                    str,
-                    [
-                        tpl[1]
-                        for tpl in queries
-                        if tpl[0] == "video_game_platform_ids[]"
-                    ],
-                )
-            ),
-            "catalog_ids": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "catalog[]"])
-            ),
-            "color_ids": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "color_ids[]"])
-            ),
-            "brand_ids": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "brand_ids[]"])
-            ),
-            "size_ids": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "size_ids[]"])
-            ),
-            "material_ids": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "material_ids[]"])
-            ),
-            "status_ids": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "status_ids[]"])
-            ),
-            "country_ids": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "country_ids[]"])
-            ),
-            "city_ids": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "city_ids[]"])
-            ),
-            "is_for_swap": ",".join(
-                map(str, [1 for tpl in queries if tpl[0] == "disposal[]"])
-            ),
-            "currency": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "currency"])
-            ),
-            "price_to": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "price_to"])
-            ),
-            "price_from": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "price_from"])
-            ),
-            "page": page,
-            "per_page": nbr_items,
-            "order": ",".join(
-                map(str, [tpl[1] for tpl in queries if tpl[0] == "order"])
-            ),
-            "time": time,
+            "search_text": " ".join(v for k, v in queries if k == "search_text"),
         }
+        for url_key, api_key in _LIST_PARAMS.items():
+            params[api_key] = ",".join(v for k, v in queries if k == url_key)
+        if any(k == "disposal[]" for k, _ in queries):
+            params["is_for_swap"] = "1"
+        for key in _SCALAR_PARAMS:
+            params[key] = ",".join(v for k, v in queries if k == key)
+        params["page"] = page
+        params["per_page"] = nbr_items
+        # Like the website, send the current time: it identifies a fresh search snapshot.
+        params["time"] = time if time is not None else int(_time.time())
+        return {k: v for k, v in params.items() if v not in ("", None)}
 
-        return params
-
-    # Aliases for backward compatibility
+    # Alias for backward compatibility
     parseUrl = parse_url

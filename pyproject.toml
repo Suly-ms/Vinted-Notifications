@@ -1,0 +1,19 @@
+[project]
+name = "deal-watcher"
+requires-python = ">=3.12"
+
+[tool.ruff]
+target-version = "py312"
+extend-exclude = ["frontend", "web_ui_plugin/dist"]
+
+[tool.ruff.lint]
+ignore = [
+    # Long-running worker loops deliberately catch every exception so one bad item or request
+    # cannot kill the process (see AUDIT.md F1).
+    "BLE001",
+    # Kept for backward compatibility with the vendored client's historical name.
+    "N999",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

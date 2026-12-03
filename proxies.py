@@ -1,9 +1,11 @@
-import random
-import requests
-import time
-from requests.exceptions import RequestException
 import concurrent.futures
-from typing import List, Optional
+import random
+import time
+from urllib.parse import urlparse
+
+import requests
+from requests.exceptions import RequestException
+
 from logger import get_logger
 
 # Get logger for this module
@@ -23,7 +25,7 @@ MAX_PROXY_WORKERS = 10
 PROXY_RECHECK_INTERVAL = 6 * 60 * 60
 
 
-def fetch_proxies_from_link(url: str) -> List[str]:
+def fetch_proxies_from_link(url: str) -> list[str]:
     """
     Fetch proxies from a URL.
 
@@ -33,18 +35,21 @@ def fetch_proxies_from_link(url: str) -> List[str]:
     Returns:
         List[str]: List of proxies.
     """
+    if urlparse(url).scheme not in ("http", "https"):
+        logger.warning("Ignoring proxy list link: only http(s) URLs are allowed")
+        return []
     try:
         response = requests.get(url, timeout=10)
         if response.status_code == 200:
             # Split by newlines and filter out empty lines
             return [line.strip() for line in response.text.splitlines() if line.strip()]
         return []
-    except Exception:
-        # If there's any error fetching proxies, return an empty list
+    except RequestException as e:
+        logger.warning(f"Could not fetch proxy list: {e}")
         return []
 
 
-def check_proxies_parallel(proxies_list: List[str]) -> List[str]:
+def check_proxies_parallel(proxies_list: list[str]) -> list[str]:
     """
     Check multiple proxies in parallel using a thread pool.
 
@@ -72,14 +77,14 @@ def check_proxies_parallel(proxies_list: List[str]) -> List[str]:
                 is_working = future.result()
                 if is_working:
                     working_proxies.append(proxy)
-            except Exception:
+            except Exception as e:
                 # If an exception occurred during checking, consider the proxy not working
-                pass
+                logger.debug(f"Proxy check failed: {e!r}")
 
     return working_proxies
 
 
-def get_random_proxy() -> Optional[str]:
+def get_random_proxy() -> str | None:
     """
     Get a random proxy from the configuration values.
 
@@ -202,23 +207,16 @@ def check_proxy(proxy: str) -> bool:
         # Create a new session for testing (ensures thread safety)
         session = requests.Session()
 
-        # Import db here to avoid circular imports
-        import db
-        import json
+        # Imported here to avoid a circular import (requester imports proxies)
+        from pyVintedVN.requester import DEFAULT_USER_AGENT, _load_header_settings
 
-        # Get user agents and default headers from the database
-        user_agents_json = db.get_parameter("user_agents")
-        default_headers_json = db.get_parameter("default_headers")
-
-        # Parse JSON strings
-        user_agents = json.loads(user_agents_json) if user_agents_json else []
-        default_headers = (
-            json.loads(default_headers_json) if default_headers_json else {}
-        )
+        user_agents, default_headers = _load_header_settings()
 
         # Set random user agent and default headers
         headers = {
-            "User-Agent": random.choice(user_agents) if user_agents else "Mozilla/5.0",
+            "User-Agent": (
+                random.choice(user_agents) if user_agents else DEFAULT_USER_AGENT
+            ),
             **default_headers,
         }
         session.headers.update(headers)
@@ -237,7 +235,7 @@ def check_proxy(proxy: str) -> bool:
             session.close()
 
 
-def convert_proxy_string_to_dict(proxy: Optional[str]) -> dict:
+def convert_proxy_string_to_dict(proxy: str | None) -> dict:
     """
     Convert a proxy string to a dictionary format.
 
@@ -250,18 +248,15 @@ def convert_proxy_string_to_dict(proxy: Optional[str]) -> dict:
     if proxy is None:
         return {}
 
-    if "://" in proxy:
-        # Protocol is specified (e.g., "http://127.0.0.1:8080")
-        protocol, address = proxy.split("://")
-        if protocol == "http":
-            return {"http": f"{proxy}", "https": f"{proxy}"}
-        return {protocol: proxy}
-    else:
-        # Protocol is not specified, default to http
-        return {"http": f"http://{proxy}", "https": f"https://{proxy}"}
+    if "://" not in proxy:
+        # No scheme: assume a plain HTTP proxy. HTTPS traffic is tunnelled through it with CONNECT, so the
+        # proxy URL itself must stay http:// for both keys.
+        proxy = f"http://{proxy}"
+    # http://, https://, socks5://, socks5h://: requests routes both schemes through the proxy URL.
+    return {"http": proxy, "https": proxy}
 
 
-def configure_proxy(session: requests.Session, proxy: Optional[str] = None) -> bool:
+def configure_proxy(session: requests.Session, proxy: str | None = None) -> bool:
     """
     Configure the proxy settings for a requests session.
 

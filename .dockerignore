@@ -44,3 +44,14 @@ docker-compose.yml
 .vscode/
 *.swp
 *.swo
+# Secrets and local tooling
+.env
+.venv/
+.pytest_cache/
+.ruff_cache/
+tests/
+.claude/
+
+# Frontend: dependencies are installed and the app is built inside the image
+frontend/node_modules/
+web_ui_plugin/dist/

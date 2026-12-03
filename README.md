@@ -1,282 +1,188 @@
-# Vinted-Notifications
+# Deal Watcher
 
-A real-time notification system for Vinted listings that works across all Vinted country domains. Get instant alerts
-when items matching your search criteria are posted.
+> Formerly **Vinted-Notifications**. Renamed in 2.1 when eBay was added: it now watches several marketplaces.
 
-![Vinted-Notifications](https://github.com/user-attachments/assets/f2788511-5a8a-4a8d-8198-a4135081a3d8)
+A real-time notification system for second-hand listings on **Vinted** (every country domain) and **eBay**. Get a
+push notification on your phone, through [ntfy](https://ntfy.sh), when an item matching your search is posted.
+Sources are pluggable: more marketplaces can be added later (see [AGENTS.md](AGENTS.md#adding-a-source)).
+
+![Deal Watcher](https://github.com/user-attachments/assets/f2788511-5a8a-4a8d-8198-a4135081a3d8)
+
+> **Version 2.0** replaces the Telegram bot with ntfy and SQLite with PostgreSQL. To upgrade from 1.x, see
+> [Upgrading from 1.x](#upgrading-from-1x).
 
 ---
 
-## ⚡ Quickstart
+## Features
 
-If you just want to get started fast with Docker Compose:
+- **Web UI**: a single-page app (Vue 3, light and dark themes, works on mobile) to manage searches, items, filters and settings, behind a login. Several accounts, each with its own data.
+- **Several marketplaces**: one search runs on Vinted (every domain), eBay (official Browse API, 14 sites), or both.
+  Each listing shows where it comes from.
+- **Push notifications with ntfy**: on the public ntfy.sh server or your own. Each notification shows the item photo and opens the listing.
+- **Search builder**: create searches in the web UI (keywords, sources, country, brands with autocomplete, price, condition), no marketplace link needed.
+- **Seller country allowlist** and **banned words** filters.
+- **Proxy support**: HTTP and SOCKS proxies, either a fixed list or a list fetched from a URL.
+
+---
+
+## Quickstart (Docker Compose)
+
+Prerequisites: Docker with the Compose plugin.
 
 ```bash
-curl -O https://raw.githubusercontent.com/Fuyucch1/Vinted-Notifications/main/docker-compose.yml
-docker-compose up -d
+git clone <this repository> deal-watcher
+cd deal-watcher
+cp .env.example .env
+# Edit .env: set POSTGRES_PASSWORD and WEB_UI_PASSWORD (for example with: openssl rand -hex 24)
+docker compose up -d --build
 ```
 
-Then open [http://localhost:8000](http://localhost:8000) in your browser.
+Then:
+
+1. Open <http://localhost:8000> and log in with `WEB_UI_USERNAME` / `WEB_UI_PASSWORD` from `.env`. On first start they become the **admin account**; afterwards, change the password in **My settings** (the variables are not read again).
+2. Go to **My settings → Notifications (ntfy)**.
+   - A random topic is pre-filled. Keep it, or set your own server, topic and access token.
+   - Click **Send test notification** to check the setup.
+3. In the [ntfy app](https://ntfy.sh/docs/subscribe/phone/) (Android, iOS or web), subscribe to the same server and topic.
+4. As admin, start the **ntfy sender** in **System** (and tick "Start the ntfy sender automatically").
+5. Create a search in **Searches**: keywords, brands, price, condition.
+6. Optional: create accounts for other people in **Users**.
+
+### Accounts
+
+Each account has its own searches, items, allowlist, banwords, message template, ntfy topic and **eBay keys**. Accounts never see each other's data. There is no public sign-up: admins create accounts in **Users** (and can reset passwords, grant admin rights or delete an account with all its data). Admins also manage the system settings (refresh delay, proxies, user agents), the ntfy sender and the logs.
+
+Forgot the admin password? `docker compose exec deal-watcher python -m scripts.reset_password admin`.
+
+The web UI is published on `127.0.0.1` only. For remote access, read [SECURITY.md](SECURITY.md).
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql://vinted:vinted@localhost:5432/vinted` | PostgreSQL connection string (set by Compose) |
+| `WEB_UI_USERNAME` | `admin` | Username of the first admin account (first start only) |
+| `WEB_UI_PASSWORD` | random, printed at startup | Password of the first admin account (first start only). **Set it.** |
+| `FLASK_SECRET_KEY` | random per start | Signs login sessions. **Set it**, or everyone is logged out at each restart |
+| `SESSION_COOKIE_SECURE` | `false` | Set `true` when the UI is served over HTTPS |
+| `BIND_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | Address of the web UI server |
+| `WEB_UI_PORT` | `8000` | Web UI port inside the container |
+| `WEB_UI_HOST_PORT` | `8000` | Host port of the web UI (Compose). Change it if 8000 is taken. |
+| `DB_POOL_MAX_SIZE` | `5` | Connections per process |
 
 ---
 
-## 📋 Features
+## Running without Docker
 
-- **Web UI**: Manage everything through an intuitive web interface
-- **Multi-Country Support**: Works on all Vinted domains regardless of country
-- **Real-Time Notifications**: Get instant alerts for new listings
-- **Multiple Search Queries**: Monitor multiple search terms simultaneously
-- **Country Filtering**: Filter items by seller's country of origin
-- **RSS Feed**: Subscribe to your search results with any RSS reader
-- **Telegram Integration**: Receive notifications directly in Telegram
+Prerequisites: Python 3.12 or later, Node.js 24 (to build the web UI), and a PostgreSQL 14+ database.
+
+```bash
+pip install -r requirements.txt
+(cd frontend && npm ci && npm run build)   # web UI, needs Node 24; writes web_ui_plugin/dist
+export DATABASE_URL=postgresql://vinted:secret@localhost:5432/vinted
+export WEB_UI_PASSWORD=choose-one
+python deal_watcher.py
+```
+
+The schema is created automatically on first start (`migrations/`).
 
 ---
 
-## 📦 Installation
-
-### Option 1: Docker Run (Simplest)
-
-#### Prerequisites
-
-- Docker installed on your system
-- Telegram bot token (for Telegram notifications)
-
-#### Setup with Docker Run
-
-1. **Create directories for persistent data**
-
-   ```bash
-   mkdir -p data logs
-   ```
-
-2. **Run the container**
-
-   ```bash
-   docker run -d \
-     --name vinted-notifications \
-     -p 8000:8000 \
-     -p 8080:8080 \
-     -v "$(pwd)/data:/app/data" \
-     -v "$(pwd)/logs:/app/logs" \
-     --restart unless-stopped \
-     fuyucch1/vinted-notifications:latest
-   ```
-
-   > **Note**: The volume mounts ensure your data and logs are preserved even if the container is removed or updated.
-   The database is stored in the `data` directory, and logs are stored in the `logs` directory.
-
-3. **Access the Web UI**
-
-   Once started, access the Web UI at [http://localhost:8000](http://localhost:8000) to complete the setup.
-
-### Option 2: Docker Compose (Recommended)
-
-#### Prerequisites
-
-- Docker and Docker Compose installed on your system
-- Telegram bot token (for Telegram notifications)
-
-#### Setup with Docker Compose
-
-1. **Create a docker-compose.yml file**
-
-   ```yaml
-   version: '3.8'
-
-   services:
-     vinted-notifications:
-       image: fuyucch1/vinted-notifications:latest
-       pull_policy: always
-       ports:
-         - "8000:8000"
-         - "8080:8080"
-       volumes:
-         - VN_data:/app/data
-         - VN_logs:/app/logs
-       restart: unless-stopped
-       read_only: true
-       tmpfs:
-         - /tmp
-
-   volumes:
-     VN_data:
-     VN_logs:
-   ```
-
-   > **Note**: This configuration uses named volumes (`VN_data` and `VN_logs`) which are managed by Docker. This ensures
-   your data and logs are preserved even if the container is removed or updated.
-
-2. **Start the container**
-
-   ```bash
-   docker-compose up -d
-   ```
-
-3. **Access the Web UI**
-
-   Once started, access the Web UI at [http://localhost:8000](http://localhost:8000) to complete the setup.
-
-### Option 3: Self-Build
-
-#### Prerequisites
-
-- Python 3.11 or higher
-- Telegram bot token (for Telegram notifications)
-
-#### Setup
-
-1. **Clone the repository or download the latest release**
-
-   ```bash
-   git clone https://github.com/Fuyucch1/Vinted-Notifications.git
-   cd Vinted-Notifications
-   ```
-
-   Alternatively, download the [latest release](https://github.com/Fuyucch1/Vinted-Notifications/releases/latest) and
-   extract it.
-
-2. **Install dependencies**
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. **Initial Configuration**
-
-   The application can be configured through the Web UI after starting. However, you can also change the Web UI port in
-   the
-   `configuration_values.py` file directly.
-
-4. **Run the application**
-
-   ```bash
-   python vinted_notifications.py
-   ```
-
-   Once started, access the Web UI at [http://localhost:8000](http://localhost:8000) to complete the setup.
-
-## 🚀 Usage
+## Usage
 
 ### Web UI
 
-The Web UI is the easiest way to manage the application. Access it at [http://localhost:8000](http://localhost:8000)
-after starting the application.
+| Page | Purpose |
+| --- | --- |
+| Dashboard | Your statistics, recent items, turn your notifications on or off |
+| Searches | Create, edit and remove searches (keywords, country, brands, price, condition) |
+| Items | Browse the items found, filtered by query |
+| Allowlist | Restrict notifications to sellers from given countries (ISO 3166 codes, e.g. `FR`) |
+| My settings | Your ntfy topic, eBay keys, banwords, message template and password |
+| Users (admin) | Create, delete and manage accounts |
+| System (admin) | Refresh delay, items per query, proxies, user agents, ntfy sender |
+| Logs (admin) | Application logs |
 
-Features available in the Web UI:
+### Searches
 
-- **Dashboard**: Overview of application status and recent items
-- **Queries Management**: Add, remove, and view search queries
-- **Items Viewing**: Browse and filter items found by the application
-- **Allowlist Management**: Filter items by seller's country
-- **Configuration**: Set up Telegram bot, RSS feed, and other settings
-- **Logs**: View application logs directly from the web interface
+Create searches on the **Searches** page, without leaving the interface:
 
-### Telegram Commands
+- **Search on**: Vinted, eBay, or both. eBay needs API keys first (see [eBay](#ebay)).
+- **Keywords**, **Vinted site** (vinted.fr, .de, .co.uk…) and **eBay site** (ebay.fr, .de, .co.uk, .com…).
+- **Brands** (Vinted only): type a few letters and pick from the suggestions (fetched from Vinted).
+- **Price** range, in the Vinted site's currency (pick an eBay site with the same currency). The maximum applies to the **total**:
+  - Vinted: price + buyer protection fee. Shipping is not included: Vinted only computes it at checkout.
+  - eBay: price + cheapest shipping to the eBay site's country.
+- **Title must contain / must not contain** (optional): comma-separated words checked against the listing title (case and accents ignored). "Must not contain" is a per-search banword list, on top of the global banwords.
+- **Condition**: new with tags, new without tags, very good, good, satisfactory.
+- **Seller countries** (optional): your Vinted already lists sellers from other countries who ship to you (a vinted.fr search returns sellers from FR, BE, DE, IT, ES, NL…). Tick countries to keep only those sellers.
 
-After configuring your Telegram bot in the Web UI, you can use the following commands:
+A Vinted search needs keywords or at least one brand; an eBay search needs keywords. eBay searches only return fixed-price and best-offer listings that ship to the eBay site's country (no auctions). Saving a search (new or edited) runs it immediately: results appear in **Items** within a few seconds. Listings already online when you create or edit a search are not notified, only new ones.
 
-- `/add_query query` - Add a search query to monitor
-- `/remove_query query_number` - Remove a specific query
-- `/remove_query all` - Remove all queries
-- `/queries` - List all active queries
-- `/hello` - Check if the bot is working
-- `/create_allowlist` - Create a country allowlist (will slow down processing)
-- `/delete_allowlist` - Delete the country allowlist
-- `/add_country XX` - Add a country to the allowlist (ISO3166 format)
-- `/remove_country XX` - Remove a country from the allowlist
-- `/allowlist` - View the current allowlist
+### Notification template
 
-### Query Examples
+The notification title is the item title. The body is built from the template set in **My settings → Filters and message**. Available placeholders: `{title}`, `{price}`, `{total}` (what the max price applies to), `{costs}` (what is added to the price, e.g. `+ 0.95 EUR protection, shipping extra` or `+ 4.99 EUR shipping`), `{fee}` (Vinted buyer protection), `{shipping}` (eBay), `{source}` (Vinted, eBay), `{brand}`, `{size}`, `{url}`, `{image}`.
 
-Queries must be added with a whole link. It works with filters.:
-
-   ```
-   /add_query https://www.vinted.fr/catalog?search_text=nike%20shoes&price_to=50&currency=EUR&brand_id[]=53
-   ```
-
-### RSS Feed
-
-The RSS feed provides an alternative way to receive notifications. After enabling it in the Web UI, access it
-at [http://localhost:8080](http://localhost:8080).
-
-## ⚙️ Advanced Configuration
-
-### Proxy Support
-
-The application supports using proxies to avoid rate limits. Those are configured in the configuration tab of the Web
-UI.
-
-### Custom Notification Format
-
-You can customize the notification message format:
-
-```python
-MESSAGE = '''\
-🆕 Title: {title}
-💶 Price: {price}
-🛍️ Brand: {brand}
-<a href='{image}'>&#8205;</a>
-'''
+```text
+💶 {total} ({price} {costs})
+🛍️ {brand}
+📏 {size}
+🏪 {source}
 ```
 
-## 🔄 Updating
+### eBay
 
-### Option 1: Docker Run
+eBay searches use the official [Browse API](https://developer.ebay.com/api-docs/buy/browse/overview.html), which is free:
 
-1. Pull the latest image:
-   ```bash
-   docker pull fuyucch1/vinted-notifications:latest
-   ```
-2. Stop and remove the existing container:
-   ```bash
-   docker stop vinted-notifications
-   docker rm vinted-notifications
-   ```
-3. Run the container again with the same command as in the installation section:
-   ```bash
-   docker run -d \
-     --name vinted-notifications \
-     -p 8000:8000 \
-     -p 8080:8080 \
-     -v "$(pwd)/data:/app/data" \
-     -v "$(pwd)/logs:/app/logs" \
-     --restart unless-stopped \
-     fuyucch1/vinted-notifications:latest
-   ```
+1. Create an account on [developer.ebay.com](https://developer.ebay.com) and create an application (keyset).
+2. Copy the **Production** Client ID (App ID) and Client Secret (Cert ID) to **My settings → eBay**, save, then click **Test the connection**. Each account uses its own keys and quota.
+3. Tick **eBay** on your searches.
 
-   > **Important**: This update method preserves your data because of the volume mounts. Your database and logs will be
-   maintained across updates as they are stored in the mounted directories.
+The default quota is 5,000 calls a day. Each eBay search runs at most every **Search interval per query** seconds (300 s by default, about 17 eBay searches). The secret is never shown again in the web UI.
 
-### Option 2: Docker Compose
+### Proxies
 
-1. Pull the latest image:
-   ```bash
-   docker pull fuyucch1/vinted-notifications:latest
-   ```
-2. Restart your container:
-   ```bash
-   docker-compose down
-   docker-compose up -d
-   ```
+An admin configures them in **System → Proxies**:
 
-   > **Important**: This update method preserves your data because of the named volumes (`VN_data` and `VN_logs`). Your
-   database and logs will be maintained across updates as they are stored in these Docker-managed volumes.
+- Separate several proxies with `;`.
+- Supported formats: `host:port`, `http://user:pass@host:port`, `socks5://host:port`.
+- You can also give an http(s) link to a list with one proxy per line.
 
-### Option 3: Self-Build
+---
 
-1. Download the latest [release](https://github.com/Fuyucch1/Vinted-Notifications/releases/latest)
-2. Back up your `vinted_notifications.db` file
-3. Replace all files with the new ones
-4. Restart the application
+## Upgrading from 1.x
 
-## 🤝 Contributing
+Version 2.0 uses PostgreSQL. Import your old SQLite database once:
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+```bash
+docker compose up -d --build
+docker compose cp ./data/vinted_notifications.db deal-watcher:/tmp/old.db
+docker compose exec deal-watcher python -m scripts.import_sqlite /tmp/old.db
+```
 
-## 📜 License
+The import copies queries, items, the allowlist and general settings. Then configure ntfy in the web UI. The Telegram settings and the old HTML message template are not imported.
 
-This project is licensed under the [GNU AFFERO GENERAL PUBLIC LICENSE](LICENSE).
+## Updating
 
-## 🙏 Acknowledgements
+```bash
+git pull
+docker compose up -d --build
+```
 
-- Thanks to [@herissondev](https://github.com/herissondev) for maintaining pyVinted, a core dependency of this project.
+Database migrations run automatically at startup.
+
+## Documentation
+
+- [DESIGN.md](DESIGN.md): architecture, processes, data model.
+- [SECURITY.md](SECURITY.md): security model, deployment hardening, reporting vulnerabilities.
+- [CONTRIBUTING.md](CONTRIBUTING.md): development setup and tests.
+- [AUDIT.md](AUDIT.md): security, bug and obsolescence audit, with the status of each finding.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE).
+
+## Acknowledgements
+
+- Fork of [Fuyucch1/Vinted-Notifications](https://github.com/Fuyucch1/Vinted-Notifications).
+- Thanks to [herissondev](https://github.com/herissondev) for pyVinted, which `pyVintedVN` is derived from.

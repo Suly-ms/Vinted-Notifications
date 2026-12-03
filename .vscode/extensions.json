@@ -1,0 +1,19 @@
+{
+  "recommendations": [
+    "ms-python.python",
+    "ms-python.vscode-pylance",
+    "ms-python.debugpy",
+    "charliermarsh.ruff",
+    "ms-python.black-formatter",
+    "vue.volar",
+    "bradlc.vscode-tailwindcss",
+    "ms-azuretools.vscode-containers",
+    "ms-ossdata.vscode-pgsql",
+    "mikestead.dotenv",
+    "tamasfe.even-better-toml",
+    "github.vscode-github-actions",
+    "davidanson.vscode-markdownlint",
+    "editorconfig.editorconfig",
+    "anthropic.claude-code"
+  ]
+}
