@@ -117,7 +117,7 @@ Exploitation : pas de sauvegarde PostgreSQL prévue. Il faudrait au moins docume
 | PySocks | 1.7.1 (2019) | N'est plus maintenu. | Passer à `httpx[socks]` ou `curl_cffi`, qui gèrent SOCKS nativement. |
 | ~~Bootstrap (vendored)~~ Corrigé | 5.3.9 / icons 1.13.2 | Remplacé par le front Vue (Tailwind + daisyUI + bootstrap-icons via npm), suivi par Dependabot (`/frontend`). | — |
 | User-Agents | Chrome 142, Firefox 145, Safari 26 (`migrations/001_initial.sql:67`) | Codés en dur : ils vieilliront comme ceux de la v1. Modifiables dans l'UI. | Les mettre à jour à chaque release, ou les dériver de la version de `curl_cffi`. |
-| `github_url` | `https://github.com/Suly-ms/Vinted-Notifications` (`migrations/001_initial.sql:54`) | Pointe vers le fork GitHub. Après le passage à Gitea, la vérification de version ne trouvera plus de release. | Le rendre configurable vers Gitea (`/api/v1/repos/{owner}/{repo}/releases/latest`), ou le désactiver. |
+| ~~`github_url`~~ Corrigé | `https://github.com/Suly-ms/deal-watcher` (migration 011) | Le dépôt GitHub est renommé `deal-watcher` et publie des releases (à partir de v2.3.0) : la vérification de version et les liens de l'interface pointent vers lui. | — |
 | Python | 3.13 (image), CI 3.12–3.14 | À jour (fin de vie de 3.13 : octobre 2029). | — |
 | PostgreSQL | 18 | À jour. | — |
 | Flask, waitress, psycopg, requests | Versions de décembre 2026 | À jour, épinglées, suivies par Dependabot. | — |
